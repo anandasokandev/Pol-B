@@ -107,6 +107,7 @@ class SuperAdminService:
         plan = Plan(
             slug=slug,
             name=payload.name.strip(),
+            pricing_model=payload.pricing_model,
             monthly_price=payload.monthly_price,
             yearly_price=payload.yearly_price,
             is_custom=payload.is_custom,
@@ -134,6 +135,7 @@ class SuperAdminService:
 
         for field in (
             "name",
+            "pricing_model",
             "monthly_price",
             "yearly_price",
             "is_custom",
@@ -173,7 +175,14 @@ class SuperAdminService:
 
     # --- Organisations ---
     def _map_org_summary(self, org: Organisation) -> OrganisationSummaryResponse:
-        active_sub = org.subscriptions[0] if org.subscriptions else None
+        sorted_subs = sorted(org.subscriptions, key=lambda s: s.created_at, reverse=True)
+        latest_sub = sorted_subs[0] if sorted_subs else None
+        now = utc_now()
+        has_active = bool(
+            latest_sub is not None
+            and latest_sub.status in ("Active", "Trial", "Expiring Soon")
+            and latest_sub.expires_at >= now
+        )
         return OrganisationSummaryResponse(
             id=org.id,
             code=org.code,
@@ -182,9 +191,26 @@ class SuperAdminService:
             owner_phone=org.owner_phone,
             owner_user_id=org.owner_user_id,
             has_login_account=org.owner_user_id is not None,
-            plan_name=active_sub.plan.name if active_sub and active_sub.plan else None,
+            plan_name=latest_sub.plan.name if latest_sub and latest_sub.plan else None,
+            subscription_id=latest_sub.id if latest_sub else None,
+            subscription_code=latest_sub.code if latest_sub else None,
+            subscription_status=(
+                "Expired"
+                if latest_sub is not None and latest_sub.expires_at < now
+                else (latest_sub.status if latest_sub else None)
+            ),
+            has_active_subscription=has_active,
+            billing_cycle=latest_sub.billing_cycle if latest_sub else None,
+            expires_at=latest_sub.expires_at if latest_sub else None,
+            pricing_model=(
+                latest_sub.plan.pricing_model if latest_sub and latest_sub.plan else "Flat"
+            ),
+            monthly_price=(
+                latest_sub.plan.monthly_price if latest_sub and latest_sub.plan else None
+            ),
+            yearly_price=(latest_sub.plan.yearly_price if latest_sub and latest_sub.plan else None),
             centres_used=len(org.centres),
-            centres_limit=active_sub.plan.max_centres if active_sub and active_sub.plan else 0,
+            centres_limit=latest_sub.plan.max_centres if latest_sub and latest_sub.plan else 0,
             status=org.status,
             created_at=org.created_at,
         )
@@ -241,9 +267,61 @@ class SuperAdminService:
             owner_user_id=owner_user.id,
             owner_name=payload.owner_name.strip(),
             owner_phone=clean_phone,
-            status=payload.status,
+            status="Trial"
+            if (payload.plan_id is not None and payload.is_trial)
+            else payload.status,
         )
         self.session.add(org)
+        await self.session.flush()
+
+        if payload.plan_id is not None:
+            plan = await self.repo.get_plan(str(payload.plan_id))
+            if plan is None:
+                raise NotFoundException("Selected subscription plan not found.")
+            now = utc_now()
+            duration_days = (
+                max(1, plan.trial_days)
+                if payload.is_trial
+                else (365 if payload.billing_cycle == "Yearly" else 30)
+            )
+            has_paid = (
+                not payload.is_trial
+                and payload.payment_amount is not None
+                and payload.payment_amount > 0
+            )
+            sub = Subscription(
+                code=_short_code("SUB"),
+                organisation_id=org.id,
+                plan_id=plan.id,
+                billing_cycle=payload.billing_cycle,
+                started_at=now,
+                expires_at=now + timedelta(days=duration_days),
+                grace_period_days=7,
+                payment_status="Verified"
+                if has_paid
+                else ("Not due" if payload.is_trial else "Pending"),
+                status="Trial" if payload.is_trial else "Active",
+            )
+            self.session.add(sub)
+            await self.session.flush()
+            self.session.add(
+                SubscriptionEvent(
+                    subscription_id=sub.id,
+                    event=(
+                        "Payment verified"
+                        if has_paid
+                        else ("Trial started" if payload.is_trial else "Subscription assigned")
+                    ),
+                    amount=Decimal(payload.payment_amount) if has_paid else None,
+                    reference=(
+                        payload.payment_reference.strip()
+                        if payload.payment_reference and payload.payment_reference.strip()
+                        else sub.code
+                    ),
+                    status="Verified" if has_paid else "Completed",
+                )
+            )
+
         await self.session.commit()
         loaded = await self.repo.get_organisation(str(org.id))
         assert loaded is not None
@@ -308,12 +386,30 @@ class SuperAdminService:
         org = await self.repo.get_organisation(identifier)
         if org is None:
             raise NotFoundException("Organisation not found.")
+
+        owner_user = (
+            await self.user_repo.get_by_id(org.owner_user_id)
+            if org.owner_user_id is not None
+            else None
+        )
+
         if payload.name is not None:
             org.name = payload.name.strip()
         if payload.owner_name is not None:
-            org.owner_name = payload.owner_name.strip()
+            clean_owner_name = payload.owner_name.strip()
+            org.owner_name = clean_owner_name
+            if owner_user is not None:
+                owner_user.name = clean_owner_name
         if payload.owner_phone is not None:
-            org.owner_phone = payload.owner_phone.strip()
+            clean_phone = payload.owner_phone.strip()
+            if clean_phone != org.owner_phone:
+                existing = await self.user_repo.get_by_phone(clean_phone)
+                if existing is not None and (owner_user is None or existing.id != owner_user.id):
+                    raise DuplicateRecordException("A user with this phone number already exists.")
+                org.owner_phone = clean_phone
+                if owner_user is not None:
+                    owner_user.phone = clean_phone
+
         await self.session.commit()
         loaded = await self.repo.get_organisation(str(org.id))
         assert loaded is not None
@@ -326,6 +422,10 @@ class SuperAdminService:
         if org is None:
             raise NotFoundException("Organisation not found.")
         org.status = status
+        if org.owner_user_id is not None:
+            owner_user = await self.user_repo.get_by_id(org.owner_user_id)
+            if owner_user is not None and not owner_user.is_superadmin:
+                owner_user.is_active = status != "Suspended"
         await self.session.commit()
         loaded = await self.repo.get_organisation(str(org.id))
         assert loaded is not None
@@ -402,6 +502,27 @@ class SuperAdminService:
         org = await self.repo.get_organisation(str(payload.organisation_id))
         if org is None:
             raise NotFoundException("Organisation not found.")
+
+        sorted_subs = sorted(org.subscriptions, key=lambda s: s.created_at, reverse=True)
+        latest_sub = sorted_subs[0] if sorted_subs else None
+        now = utc_now()
+        if (
+            latest_sub is None
+            or latest_sub.status not in ("Active", "Trial", "Expiring Soon")
+            or latest_sub.expires_at < now
+        ):
+            raise BusinessRuleException(
+                "Cannot create a centre without an active subscription for this organisation. "
+                "Assign or renew a subscription first.",
+                error_code="NO_ACTIVE_SUBSCRIPTION",
+            )
+        if latest_sub.plan and len(org.centres) >= latest_sub.plan.max_centres:
+            raise BusinessRuleException(
+                f"Centre limit ({latest_sub.plan.max_centres}) reached for plan "
+                f"'{latest_sub.plan.name}'. Upgrade the plan to add more centres.",
+                error_code="CENTRE_LIMIT_REACHED",
+            )
+
         centre = Centre(
             code=_short_code("KL-PUC"),
             name=payload.name.strip(),

@@ -2,12 +2,15 @@
 
 import uuid
 from datetime import date
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, File, Query, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_current_active_user
 from app.common.responses import SuccessResponse
+from app.core.exceptions import NotFoundException
 from app.db.session import get_db_session
 from app.modules.owner.schemas import (
     BillCollectRequest,
@@ -22,12 +25,20 @@ from app.modules.owner.schemas import (
     DailyClosingSummary,
     FinanceTransactionCreateRequest,
     FinanceTransactionResponse,
+    InsuranceActivityCreateRequest,
+    InsuranceEnquiryCreateRequest,
+    InsuranceEnquiryResponse,
+    InsuranceEnquiryStatusRequest,
+    InsuranceOverviewResponse,
+    InsurancePolicyCreateRequest,
+    InsurancePolicyResponse,
     OwnerCentreCreateRequest,
     OwnerCentreDetailResponse,
     OwnerCentreListResponse,
     OwnerCentreStatusRequest,
     OwnerCentreUpdateRequest,
     OwnerFinanceOverviewResponse,
+    OwnerLogoUploadResponse,
     OwnerOverviewResponse,
     OwnerProfileUpdateRequest,
     OwnerReportsResponse,
@@ -39,6 +50,10 @@ from app.modules.owner.schemas import (
     OwnerStaffMemberResponse,
     OwnerStaffStatusRequest,
     OwnerStaffUpdateRequest,
+    OwnerSubscriptionStatusResponse,
+    PincodeLookupResponse,
+    PucOcrExtractResponse,
+    PucPhoneLookupResponse,
     PucRecordCreateRequest,
     PucRecordListResponse,
     PucRecordResponse,
@@ -76,6 +91,139 @@ async def create_puc_record(
     """Save a new PUC test record for one of the owner's centres."""
     record = await OwnerService(session).create_puc_record(current_user, payload)
     return SuccessResponse(message="PUC record saved successfully.", data=record)
+
+
+@router.get(
+    "/puc-records/lookup-by-phone",
+    response_model=SuccessResponse[PucPhoneLookupResponse],
+)
+async def lookup_puc_by_phone(
+    phone: str = Query(min_length=10, max_length=20),
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[PucPhoneLookupResponse]:
+    """Look up customer details and linked vehicles by phone number for PUC entry."""
+    data = await OwnerService(session).lookup_by_phone(current_user, phone)
+    return SuccessResponse(message="Lookup completed.", data=data)
+
+
+@router.post(
+    "/puc-records/ocr",
+    response_model=SuccessResponse[PucOcrExtractResponse],
+)
+async def extract_puc_certificate_ocr(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[PucOcrExtractResponse]:
+    """Run local offline OCR on an uploaded PUC certificate image or PDF."""
+    content = await file.read()
+    data = await OwnerService(session).extract_puc_ocr(
+        current_user,
+        filename=file.filename or "certificate",
+        content=content,
+    )
+    return SuccessResponse(message="Certificate text extracted.", data=data)
+
+
+@router.get("/insurance", response_model=SuccessResponse[InsuranceOverviewResponse])
+async def get_insurance_overview(
+    centre_id: uuid.UUID | None = Query(default=None),
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[InsuranceOverviewResponse]:
+    """Retrieve insurance KPIs, conversion series, enquiries, policies, and renewals."""
+    data = await OwnerService(session).get_insurance_overview(current_user, centre_id=centre_id)
+    return SuccessResponse(message="Insurance overview retrieved.", data=data)
+
+
+@router.post(
+    "/insurance/enquiries",
+    response_model=SuccessResponse[InsuranceEnquiryResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_insurance_enquiry(
+    payload: InsuranceEnquiryCreateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[InsuranceEnquiryResponse]:
+    """Create a new vehicle insurance enquiry."""
+    enquiry = await OwnerService(session).create_insurance_enquiry(current_user, payload)
+    return SuccessResponse(message="Insurance enquiry saved.", data=enquiry)
+
+
+@router.patch(
+    "/insurance/enquiries/{enquiry_id}/status",
+    response_model=SuccessResponse[InsuranceEnquiryResponse],
+)
+async def update_insurance_enquiry_status(
+    enquiry_id: uuid.UUID,
+    payload: InsuranceEnquiryStatusRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[InsuranceEnquiryResponse]:
+    """Update insurance enquiry status."""
+    enquiry = await OwnerService(session).update_insurance_enquiry_status(
+        current_user, enquiry_id, payload
+    )
+    return SuccessResponse(message="Enquiry status updated.", data=enquiry)
+
+
+@router.post(
+    "/insurance/enquiries/{enquiry_id}/activities",
+    response_model=SuccessResponse[InsuranceEnquiryResponse],
+)
+async def add_enquiry_activity(
+    enquiry_id: uuid.UUID,
+    payload: InsuranceActivityCreateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[InsuranceEnquiryResponse]:
+    """Record a call, WhatsApp, or remark entry in an enquiry's activity history."""
+    enquiry = await OwnerService(session).add_enquiry_activity(current_user, enquiry_id, payload)
+    return SuccessResponse(message="Activity recorded.", data=enquiry)
+
+
+@router.post(
+    "/insurance/enquiries/{enquiry_id}/quotations",
+    response_model=SuccessResponse[InsuranceEnquiryResponse],
+)
+async def upload_enquiry_quotation(
+    enquiry_id: uuid.UUID,
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[InsuranceEnquiryResponse]:
+    """Upload a quotation PDF/image to an insurance enquiry."""
+    enquiry = await OwnerService(session).upload_enquiry_quotation(current_user, enquiry_id, file)
+    return SuccessResponse(message="Quotation attached.", data=enquiry)
+
+
+@router.get("/uploads/quotations/{filename}")
+async def get_uploaded_quotation(filename: str) -> FileResponse:
+    """Serve an uploaded quotation file from local storage."""
+    safe_name = Path(filename).name
+    if safe_name != filename or ".." in filename:
+        raise NotFoundException(message="Quotation file not found.", error_code="FILE_NOT_FOUND")
+    file_path = Path(__file__).resolve().parents[3] / "uploads" / "quotations" / safe_name
+    if not file_path.is_file():
+        raise NotFoundException(message="Quotation file not found.", error_code="FILE_NOT_FOUND")
+    return FileResponse(file_path)
+
+
+@router.post(
+    "/insurance/policies",
+    response_model=SuccessResponse[InsurancePolicyResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_insurance_policy(
+    payload: InsurancePolicyCreateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[InsurancePolicyResponse]:
+    """Add a new motor insurance policy."""
+    policy = await OwnerService(session).create_insurance_policy(current_user, payload)
+    return SuccessResponse(message="Insurance policy saved.", data=policy)
 
 
 @router.get("/puc-records", response_model=SuccessResponse[PucRecordListResponse])
@@ -464,6 +612,19 @@ async def update_renewal_followup(
     return SuccessResponse(message="Follow-up status updated.", data=item)
 
 
+@router.get(
+    "/subscription-status",
+    response_model=SuccessResponse[OwnerSubscriptionStatusResponse],
+)
+async def get_owner_subscription_status(
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerSubscriptionStatusResponse]:
+    """Return active/expired subscription status, per-centre pricing, and admin contact details."""
+    data = await OwnerService(session).get_subscription_status(current_user)
+    return SuccessResponse(message="Subscription status retrieved.", data=data)
+
+
 @router.get("/settings", response_model=SuccessResponse[OwnerSettingsBundleResponse])
 async def get_owner_settings(
     current_user: User = Depends(get_current_active_user),
@@ -487,6 +648,41 @@ async def save_owner_setting(
     """Save configuration for a specific owner settings section."""
     saved = await OwnerService(session).save_setting(current_user, section_key, payload)
     return SuccessResponse(message="Settings saved successfully.", data=saved)
+
+
+@router.post("/settings/logo", response_model=SuccessResponse[OwnerLogoUploadResponse])
+async def upload_business_logo(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerLogoUploadResponse]:
+    """Upload business logo to local project storage and save its URL."""
+    result = await OwnerService(session).upload_business_logo(current_user, file)
+    return SuccessResponse(message="Logo uploaded successfully.", data=result)
+
+
+@router.get("/uploads/logos/{filename}")
+async def get_uploaded_logo(filename: str) -> FileResponse:
+    """Serve an uploaded business logo from local project storage."""
+    safe_name = Path(filename).name
+    if safe_name != filename or ".." in filename:
+        raise NotFoundException(message="Logo file not found.", error_code="LOGO_NOT_FOUND")
+    file_path = Path(__file__).resolve().parents[3] / "uploads" / "logos" / safe_name
+    if not file_path.is_file():
+        raise NotFoundException(message="Logo file not found.", error_code="LOGO_NOT_FOUND")
+    return FileResponse(file_path)
+
+
+@router.get("/pincode/{pincode}", response_model=SuccessResponse[PincodeLookupResponse])
+async def lookup_pincode(
+    pincode: str,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[PincodeLookupResponse]:
+    """Look up city, state, and post offices for an Indian PIN code."""
+    _ = current_user
+    data = await OwnerService(session).lookup_pincode(pincode)
+    return SuccessResponse(message="PIN code details retrieved.", data=data)
 
 
 @router.patch("/settings/profile", response_model=SuccessResponse[dict])

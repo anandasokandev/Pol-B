@@ -466,6 +466,36 @@ class OwnerSettingSectionResponse(BaseModel):
     data: dict
 
 
+class AdminContactInfo(BaseModel):
+    """Platform administrator contact details shown when subscription renewal is needed."""
+
+    name: str
+    phone: str
+    email: str | None = None
+
+
+class OwnerSubscriptionStatusResponse(BaseModel):
+    """Live subscription status and pricing breakdown for owner or centre staff."""
+
+    organisation_id: uuid.UUID | None = None
+    organisation_name: str | None = None
+    has_active_subscription: bool
+    is_expiring_soon: bool = False
+    days_remaining: int | None = None
+    status: str
+    plan_name: str | None = None
+    pricing_model: str = "Flat"
+    monthly_price: float = 0.0
+    yearly_price: float = 0.0
+    centres_count: int = 0
+    calculated_monthly_amount: float = 0.0
+    calculated_yearly_amount: float = 0.0
+    billing_cycle: str | None = None
+    expires_at: datetime | None = None
+    is_owner: bool = False
+    admin_contact: AdminContactInfo
+
+
 class OwnerSubscriptionInfo(BaseModel):
     """Subscription and usage summary for the owner's Settings -> Subscription tab."""
 
@@ -494,9 +524,209 @@ class OwnerSettingSaveRequest(BaseModel):
     data: dict
 
 
+class OwnerLogoUploadResponse(BaseModel):
+    """Response returned after uploading an organisation logo."""
+
+    logo_url: str
+
+
+class PincodePostOfficeItem(BaseModel):
+    """Post office entry returned by India Post PIN code lookup."""
+
+    name: str
+    block: str | None = None
+    district: str
+    state: str
+
+
+class PincodeLookupResponse(BaseModel):
+    """Normalized PIN code lookup response for address auto-fill."""
+
+    pincode: str
+    city: str
+    state: str
+    post_offices: list[PincodePostOfficeItem]
+
+
 class OwnerProfileUpdateRequest(BaseModel):
     """Update the logged-in owner's profile."""
 
     name: str = Field(min_length=2, max_length=150)
     phone: str = Field(min_length=10, max_length=20)
     email: str | None = Field(default=None, max_length=255)
+
+
+class PucLinkedVehicleOption(BaseModel):
+    """Previously recorded vehicle details linked to a customer's phone number."""
+
+    rc_number: str
+    vehicle_type: str
+    bs_norm: str
+    fuel_type: str | None = None
+    centre_id: uuid.UUID | None = None
+    test_fee: float | None = None
+
+
+class PucPhoneLookupResponse(BaseModel):
+    """Customer and linked vehicle suggestions for PUC entry phone lookup."""
+
+    found: bool
+    customer_name: str | None = None
+    customer_phone: str | None = None
+    vehicles: list[PucLinkedVehicleOption]
+
+
+class PucOcrExtractResponse(BaseModel):
+    """Structured fields extracted from an uploaded PUC certificate via local OCR."""
+
+    rc_number: str | None = None
+    customer_name: str | None = None
+    customer_phone: str | None = None
+    bs_norm: str | None = None
+    vehicle_type: str | None = None
+    fuel_type: str | None = None
+    certificate_number: str | None = None
+    test_fee: float | None = None
+    valid_until: str | None = None
+    status: str | None = None
+    raw_text: str = ""
+
+
+class InsuranceConversionPoint(BaseModel):
+    """Monthly insurance enquiry & conversion series point."""
+
+    month: str
+    enquiries: int
+    converted: int
+
+
+class InsuranceActivityItem(BaseModel):
+    """Single activity log entry on an insurance enquiry."""
+
+    id: str
+    kind: str
+    actor: str
+    message: str
+    created_at: str
+
+
+class InsuranceQuotationItem(BaseModel):
+    """Uploaded quotation file attached to an insurance enquiry."""
+
+    id: str
+    filename: str
+    file_url: str
+    uploaded_at: str
+
+
+class InsuranceEnquiryResponse(BaseModel):
+    """Insurance enquiry and follow-up item."""
+
+    id: uuid.UUID
+    code: str
+    centre_id: uuid.UUID
+    centre_name: str
+    customer_name: str
+    customer_phone: str
+    rc_number: str
+    enquiry_type: str = "New Policy"
+    source: str = "Direct"
+    vehicle_type: str | None = None
+    fuel_type: str | None = None
+    assigned_to: str | None = None
+    followup_at: datetime | None = None
+    status: str
+    is_overdue: bool = False
+    notes: str | None = None
+    has_linked_customer: bool = False
+    has_linked_vehicle: bool = False
+    activities: list[InsuranceActivityItem] = Field(default_factory=list)
+    quotations: list[InsuranceQuotationItem] = Field(default_factory=list)
+    created_at: datetime
+
+
+class InsurancePolicyResponse(BaseModel):
+    """Motor insurance policy item."""
+
+    id: uuid.UUID
+    centre_id: uuid.UUID
+    centre_name: str
+    customer_name: str
+    customer_phone: str
+    rc_number: str
+    insurer: str
+    policy_number: str | None = None
+    policy_type: str
+    premium_amount: float
+    expiry_date: date
+    status: str
+    notes: str | None = None
+
+
+class InsuranceOverviewResponse(BaseModel):
+    """Complete Insurance dashboard, enquiries, policies, and renewals."""
+
+    centres: list[OwnerCentreOption]
+    staff_names: list[str] = Field(default_factory=list)
+    open_enquiries_count: int
+    new_enquiries_this_week: int
+    followups_today_count: int
+    overdue_followups_count: int
+    active_policies_count: int
+    upcoming_renewals_count: int
+    conversion_series: list[InsuranceConversionPoint]
+    pending_followups: list[InsuranceEnquiryResponse]
+    upcoming_renewals: list[InsurancePolicyResponse]
+    enquiries: list[InsuranceEnquiryResponse]
+    policies: list[InsurancePolicyResponse]
+
+
+class InsuranceEnquiryCreateRequest(BaseModel):
+    """Create a new vehicle insurance enquiry."""
+
+    centre_id: uuid.UUID
+    customer_name: str = Field(min_length=1, max_length=150)
+    customer_phone: str = Field(min_length=10, max_length=20)
+    rc_number: str = Field(min_length=4, max_length=30)
+    enquiry_type: str = Field(default="New Policy", max_length=30)
+    source: str = Field(default="Direct", max_length=50)
+    vehicle_type: str | None = Field(default=None, max_length=50)
+    fuel_type: str | None = Field(default=None, max_length=30)
+    assigned_to: str | None = Field(default=None, max_length=100)
+    followup_at: datetime | None = None
+    notes: str | None = Field(default=None, max_length=255)
+
+
+class InsuranceEnquiryStatusRequest(BaseModel):
+    """Update status, staff assignment, or follow-up date of an insurance enquiry."""
+
+    status: str | None = Field(
+        default=None,
+        pattern="^(New|Contacted|Quote Shared|Follow-up|Converted|Closed|Open|Lost)$",
+    )
+    assigned_to: str | None = Field(default=None, max_length=100)
+    followup_at: datetime | None = None
+    remark: str | None = Field(default=None, max_length=255)
+
+
+class InsuranceActivityCreateRequest(BaseModel):
+    """Add an activity remark/call/whatsapp entry to an insurance enquiry."""
+
+    kind: str = Field(default="call", pattern="^(call|whatsapp|note|quote)$")
+    message: str = Field(min_length=1, max_length=500)
+    actor: str | None = Field(default=None, max_length=100)
+
+
+class InsurancePolicyCreateRequest(BaseModel):
+    """Add a new motor insurance policy."""
+
+    centre_id: uuid.UUID
+    customer_name: str = Field(min_length=1, max_length=150)
+    customer_phone: str = Field(min_length=10, max_length=20)
+    rc_number: str = Field(min_length=4, max_length=30)
+    insurer: str = Field(min_length=2, max_length=120)
+    policy_number: str | None = Field(default=None, max_length=80)
+    policy_type: str = Field(default="Comprehensive", max_length=40)
+    premium_amount: Decimal = Field(default=Decimal("0.00"), ge=0)
+    expiry_date: date
+    notes: str | None = Field(default=None, max_length=255)

@@ -16,6 +16,8 @@ from app.modules.owner.models import (  # noqa: F401
     CustomerProfile,
     DailyClosing,
     FinanceTransaction,
+    InsuranceEnquiry,
+    InsurancePolicy,
     OwnerSetting,
     PucRecord,
 )

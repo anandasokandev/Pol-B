@@ -27,6 +27,7 @@ class PlanResponse(BaseModel):
     id: uuid.UUID
     slug: str
     name: str
+    pricing_model: str = "Flat"
     monthly_price: Decimal | None = None
     yearly_price: Decimal | None = None
     is_custom: bool
@@ -58,6 +59,7 @@ class PlanCreateRequest(BaseModel):
 
     name: str = Field(min_length=1, max_length=100)
     slug: str | None = Field(default=None, max_length=50)
+    pricing_model: str = Field(default="Flat", pattern=r"^(Flat|Per-Centre)$")
     monthly_price: Decimal | None = Field(default=None, ge=0)
     yearly_price: Decimal | None = Field(default=None, ge=0)
     is_custom: bool = False
@@ -77,6 +79,7 @@ class PlanUpdateRequest(BaseModel):
     """Update an existing subscription plan."""
 
     name: str | None = Field(default=None, min_length=1, max_length=100)
+    pricing_model: str | None = Field(default=None, pattern=r"^(Flat|Per-Centre)$")
     monthly_price: Decimal | None = Field(default=None, ge=0)
     yearly_price: Decimal | None = Field(default=None, ge=0)
     is_custom: bool | None = None
@@ -103,6 +106,15 @@ class OrganisationSummaryResponse(BaseModel):
     owner_user_id: uuid.UUID | None = None
     has_login_account: bool = False
     plan_name: str | None = None
+    subscription_id: uuid.UUID | None = None
+    subscription_code: str | None = None
+    subscription_status: str | None = None
+    has_active_subscription: bool = False
+    billing_cycle: str | None = None
+    expires_at: datetime | None = None
+    pricing_model: str = "Flat"
+    monthly_price: Decimal | None = None
+    yearly_price: Decimal | None = None
     centres_used: int = 0
     centres_limit: int = 0
     status: str
@@ -129,6 +141,11 @@ class OrganisationCreateRequest(BaseModel):
     owner_email: EmailStr | None = None
     owner_password: str = Field(min_length=MIN_PASSWORD_LENGTH, max_length=MAX_PASSWORD_LENGTH)
     status: str = Field(default="Active")
+    plan_id: uuid.UUID | None = None
+    billing_cycle: str = Field(default="Monthly", pattern=r"^(Monthly|Yearly)$")
+    is_trial: bool = False
+    payment_amount: Decimal | None = Field(default=None, ge=0)
+    payment_reference: str | None = Field(default=None, max_length=100)
 
 
 class SetOrganisationPasswordRequest(BaseModel):

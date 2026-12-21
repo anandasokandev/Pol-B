@@ -1,11 +1,15 @@
 """Business logic for Organisation Owner overview and PUC record entry."""
 
+import asyncio
 import math
 import secrets
 import uuid
 from datetime import date, timedelta
 from decimal import Decimal
+from pathlib import Path
 
+import httpx
+from fastapi import UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.common.utils import utc_now
@@ -21,10 +25,14 @@ from app.modules.owner.models import (
     CustomerProfile,
     DailyClosing,
     FinanceTransaction,
+    InsuranceEnquiry,
+    InsurancePolicy,
     PucRecord,
 )
+from app.modules.owner.ocr import extract_text_from_certificate, parse_puc_certificate_text
 from app.modules.owner.repository import OwnerRepository
 from app.modules.owner.schemas import (
+    AdminContactInfo,
     BillCollectRequest,
     BillCreateRequest,
     BillListResponse,
@@ -37,6 +45,17 @@ from app.modules.owner.schemas import (
     DailyClosingSummary,
     FinanceTransactionCreateRequest,
     FinanceTransactionResponse,
+    InsuranceActivityCreateRequest,
+    InsuranceActivityItem,
+    InsuranceConversionPoint,
+    InsuranceEnquiryCreateRequest,
+    InsuranceEnquiryResponse,
+    InsuranceEnquiryStatusRequest,
+    InsuranceOverviewResponse,
+    InsurancePolicyCreateRequest,
+    InsurancePolicyResponse,
+    InsuranceQuotationItem,
+    OwnerActivityPoint,
     OwnerCentreCreateRequest,
     OwnerCentreDetailResponse,
     OwnerCentreListResponse,
@@ -46,6 +65,7 @@ from app.modules.owner.schemas import (
     OwnerCentreUpdateRequest,
     OwnerFinanceOverviewResponse,
     OwnerIncomeExpensePoint,
+    OwnerLogoUploadResponse,
     OwnerOverviewResponse,
     OwnerProfileUpdateRequest,
     OwnerReportsResponse,
@@ -59,7 +79,13 @@ from app.modules.owner.schemas import (
     OwnerStaffStatusRequest,
     OwnerStaffUpdateRequest,
     OwnerSubscriptionInfo,
+    OwnerSubscriptionStatusResponse,
     OwnerVehicleCategorySlice,
+    PincodeLookupResponse,
+    PincodePostOfficeItem,
+    PucLinkedVehicleOption,
+    PucOcrExtractResponse,
+    PucPhoneLookupResponse,
     PucRecordCreateRequest,
     PucRecordListResponse,
     PucRecordResponse,
@@ -116,6 +142,23 @@ class OwnerService:
                 raise NotFoundException("Centre not found in your organisation.")
 
         stats = await self.repo.get_overview_stats(org.id, centre_id=centre_id)
+        all_records = await self.repo.get_records_for_reports(org.id, centre_id=centre_id)
+        monthly_buckets: dict[str, dict[str, float]] = {}
+        for r in all_records:
+            m_label = r.tested_at.strftime("%b")
+            bucket = monthly_buckets.setdefault(m_label, {"tests": 0.0, "revenue": 0.0})
+            bucket["tests"] += 1.0
+            bucket["revenue"] = round(bucket["revenue"] + float(r.test_fee), 2)
+
+        activity_series = [
+            OwnerActivityPoint(
+                month=month_lbl,
+                tests=int(vals["tests"]),
+                revenue=vals["revenue"],
+            )
+            for month_lbl, vals in monthly_buckets.items()
+        ]
+
         centres = [
             OwnerCentreOption(
                 id=c.id,
@@ -136,7 +179,7 @@ class OwnerService:
             collections_total=stats["collections_total"],
             renewals_due_count=stats["renewals_due_count"],
             surplus_total=stats["surplus_total"],
-            activity_series=[],
+            activity_series=activity_series,
             recent_records=[self._map_record(r) for r in stats["recent"]],
         )
 
@@ -180,6 +223,34 @@ class OwnerService:
         self.session.add(record)
         centre.puc_records_count = (centre.puc_records_count or 0) + 1
         centre.last_active_at = now
+
+        # Auto-upsert customer profile for this PUC record
+        existing_customer = await self.repo.get_owned_customer_by_phone(
+            org.id, record.customer_phone
+        )
+        if existing_customer is None:
+            self.session.add(
+                CustomerProfile(
+                    organisation_id=org.id,
+                    centre_id=centre.id,
+                    name=record.customer_name,
+                    phone=record.customer_phone,
+                    location=centre.district,
+                    customer_type="Individual",
+                    reminder_consent="Not set",
+                    linked_rc_numbers=record.rc_number,
+                )
+            )
+        else:
+            existing_rcs = [
+                rc.strip().upper()
+                for rc in (existing_customer.linked_rc_numbers or "").split(",")
+                if rc.strip()
+            ]
+            if record.rc_number not in existing_rcs:
+                existing_rcs.append(record.rc_number)
+                existing_customer.linked_rc_numbers = ", ".join(existing_rcs)
+
         await self.session.commit()
         await self.session.refresh(record)
         return self._map_record(record, centre_name=centre.name)
@@ -244,6 +315,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         record = await self.repo.get_owned_record(org.id, record_id)
         if record is None:
             raise NotFoundException("PUC record not found.")
@@ -288,6 +360,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         rows, total_count, active_count, inactive_count = await self.repo.list_owned_centres(
             org.id,
             search=search,
@@ -310,6 +383,29 @@ class OwnerService:
             raise ForbiddenException(
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
+            )
+
+        sub = await self.repo.get_latest_subscription(org.id)
+        now = utc_now()
+        if (
+            sub is None
+            or sub.status not in ("Active", "Trial", "Expiring Soon")
+            or sub.expires_at < now
+        ):
+            raise BusinessRuleException(
+                message=(
+                    "Cannot create a centre without an active subscription. "
+                    "Please renew your subscription first."
+                ),
+                error_code="NO_ACTIVE_SUBSCRIPTION",
+            )
+        if sub.plan and len(org.centres) >= sub.plan.max_centres:
+            raise BusinessRuleException(
+                message=(
+                    f"Centre limit ({sub.plan.max_centres}) reached for your "
+                    f"current plan ({sub.plan.name})."
+                ),
+                error_code="CENTRE_LIMIT_REACHED",
             )
 
         if payload.code and payload.code.strip():
@@ -353,6 +449,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         centre = await self.repo.get_owned_centre(org.id, centre_id)
         if centre is None:
             raise NotFoundException("Centre not found in your organisation.")
@@ -379,6 +476,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         centre = await self.repo.get_owned_centre(org.id, centre_id)
         if centre is None:
             raise NotFoundException("Centre not found in your organisation.")
@@ -462,6 +560,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         assignments = await self.repo.get_org_staff_assignments(org.id)
         all_members = self._build_staff_members(current_user, assignments)
 
@@ -581,6 +680,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         if staff_user_id == current_user.id:
             raise BusinessRuleException("Owner account cannot be modified from staff management.")
 
@@ -654,6 +754,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         if staff_user_id == current_user.id:
             raise BusinessRuleException("Owner account cannot be deactivated.")
 
@@ -944,6 +1045,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         centre = await self.repo.get_owned_centre(org.id, payload.centre_id)
         if centre is None:
             raise NotFoundException("Centre not found in your organisation.")
@@ -988,6 +1090,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         tx = await self.repo.get_owned_finance_transaction(org.id, tx_id)
         if tx is None:
             raise NotFoundException("Transaction not found.")
@@ -1005,6 +1108,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         centre = await self.repo.get_owned_centre(org.id, payload.centre_id)
         if centre is None:
             raise NotFoundException("Centre not found in your organisation.")
@@ -1110,6 +1214,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         if centre_id is not None:
             owned_centre = await self.repo.get_owned_centre(org.id, centre_id)
             if owned_centre is None:
@@ -1166,6 +1271,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         centre = await self.repo.get_owned_centre(org.id, payload.centre_id)
         if centre is None:
             raise NotFoundException("Centre not found in your organisation.")
@@ -1210,6 +1316,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         bill = await self.repo.get_owned_bill(org.id, bill_id)
         if bill is None:
             raise NotFoundException("Bill not found.")
@@ -1236,6 +1343,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         bill = await self.repo.get_owned_bill(org.id, bill_id)
         if bill is None:
             raise NotFoundException("Bill not found.")
@@ -1291,6 +1399,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         if centre_id is not None:
             owned_centre = await self.repo.get_owned_centre(org.id, centre_id)
             if owned_centre is None:
@@ -1341,6 +1450,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         centre_name: str | None = None
         if payload.centre_id is not None:
             centre = await self.repo.get_owned_centre(org.id, payload.centre_id)
@@ -1378,6 +1488,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         customer = await self.repo.get_owned_customer(org.id, customer_id)
         if customer is None:
             raise NotFoundException("Customer not found.")
@@ -1422,6 +1533,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         if centre_id is not None:
             owned_centre = await self.repo.get_owned_centre(org.id, centre_id)
             if owned_centre is None:
@@ -1489,6 +1601,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         record = await self.repo.get_owned_record(org.id, record_id)
         if record is None:
             raise NotFoundException("PUC record not found.")
@@ -1508,6 +1621,76 @@ class OwnerService:
             followup_status=record.followup_status,
         )
 
+    async def get_subscription_status(
+        self,
+        current_user: User,
+    ) -> OwnerSubscriptionStatusResponse:
+        org, is_owner = await self.repo.get_user_organisation(current_user.id)
+        admin_user = await self.repo.get_superadmin_contact()
+        admin_contact = AdminContactInfo(
+            name=admin_user.name if admin_user else "Platform Admin",
+            phone=admin_user.phone if admin_user else "Contact Support",
+            email=admin_user.email if admin_user else None,
+        )
+
+        if org is None:
+            return OwnerSubscriptionStatusResponse(
+                has_active_subscription=False,
+                status="None",
+                is_owner=False,
+                admin_contact=admin_contact,
+            )
+
+        sub = await self.repo.get_latest_subscription(org.id)
+        centres_count = len(org.centres)
+        now = utc_now()
+
+        if sub is None:
+            return OwnerSubscriptionStatusResponse(
+                organisation_id=org.id,
+                organisation_name=org.name,
+                has_active_subscription=False,
+                status="None",
+                centres_count=centres_count,
+                is_owner=is_owner,
+                admin_contact=admin_contact,
+            )
+
+        is_expired = sub.expires_at < now
+        has_active = sub.status in {"Active", "Trial", "Expiring Soon"} and not is_expired
+        days_remaining = max(0, (sub.expires_at.date() - now.date()).days) if not is_expired else 0
+        is_expiring_soon = has_active and days_remaining <= 7
+
+        plan = sub.plan
+        pricing_model = plan.pricing_model if plan else "Flat"
+        monthly_price = float(plan.monthly_price or 0) if plan else 0.0
+        yearly_price = float(plan.yearly_price or 0) if plan else 0.0
+        multiplier = max(1, centres_count) if pricing_model == "Per-Centre" else 1
+
+        effective_status = "Expired" if is_expired else sub.status
+        if is_expiring_soon and effective_status == "Active":
+            effective_status = "Expiring Soon"
+
+        return OwnerSubscriptionStatusResponse(
+            organisation_id=org.id,
+            organisation_name=org.name,
+            has_active_subscription=has_active,
+            is_expiring_soon=is_expiring_soon,
+            days_remaining=days_remaining,
+            status=effective_status,
+            plan_name=plan.name if plan else None,
+            pricing_model=pricing_model,
+            monthly_price=monthly_price,
+            yearly_price=yearly_price,
+            centres_count=centres_count,
+            calculated_monthly_amount=round(monthly_price * multiplier, 2),
+            calculated_yearly_amount=round(yearly_price * multiplier, 2),
+            billing_cycle=sub.billing_cycle,
+            expires_at=sub.expires_at,
+            is_owner=is_owner,
+            admin_contact=admin_contact,
+        )
+
     async def get_settings_bundle(self, current_user: User) -> OwnerSettingsBundleResponse:
         org = await self.repo.get_owned_organisation(current_user.id)
         if org is None:
@@ -1515,6 +1698,7 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
         saved = await self.repo.list_owner_settings(org.id)
         sub = await self.repo.get_latest_subscription(org.id)
         assignments = await self.repo.get_org_staff_assignments(org.id)
@@ -1565,10 +1749,136 @@ class OwnerService:
                 message="No organisation is assigned to this account.",
                 error_code="NO_OWNED_ORGANISATION",
             )
+
+        if section_key == "business-profile":
+            business_name = str(payload.data.get("businessName") or "").strip()
+            if business_name:
+                org.name = business_name[:150]
         record = await self.repo.upsert_owner_setting(org.id, section_key, payload.data)
         await self.session.commit()
         await self.session.refresh(record)
         return OwnerSettingSectionResponse(section_key=record.section_key, data=record.data)
+
+    async def upload_business_logo(
+        self,
+        current_user: User,
+        file: UploadFile,
+    ) -> OwnerLogoUploadResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+
+        allowed_types = {
+            "image/png": ".png",
+            "image/jpeg": ".jpg",
+            "image/jpg": ".jpg",
+            "image/webp": ".webp",
+            "image/svg+xml": ".svg",
+        }
+        content_type = (file.content_type or "").lower()
+        ext = allowed_types.get(content_type)
+        if ext is None:
+            raise BusinessRuleException(
+                message="Only PNG, JPG, WEBP, or SVG logo images are supported.",
+                error_code="INVALID_LOGO_TYPE",
+            )
+
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise BusinessRuleException(
+                message="Uploaded logo file is empty.",
+                error_code="EMPTY_LOGO_FILE",
+            )
+        if len(raw_bytes) > 2 * 1024 * 1024:
+            raise BusinessRuleException(
+                message="Logo image must be 2 MB or smaller.",
+                error_code="LOGO_TOO_LARGE",
+            )
+
+        logos_dir = Path(__file__).resolve().parents[3] / "uploads" / "logos"
+        logos_dir.mkdir(parents=True, exist_ok=True)
+        filename = f"{org.id}_{uuid.uuid4().hex[:12]}{ext}"
+        (logos_dir / filename).write_bytes(raw_bytes)
+
+        logo_url = f"/api/v1/owner/uploads/logos/{filename}"
+
+        # Persist logoUrl into business-profile settings so it survives page reloads immediately.
+        existing = await self.repo.list_owner_settings(org.id)
+        current_data: dict = {}
+        for section in existing:
+            if section.section_key == "business-profile":
+                current_data = dict(section.data)
+                break
+        current_data["logoUrl"] = logo_url
+        await self.repo.upsert_owner_setting(org.id, "business-profile", current_data)
+        await self.session.commit()
+
+        return OwnerLogoUploadResponse(logo_url=logo_url)
+
+    async def lookup_pincode(self, pincode: str) -> PincodeLookupResponse:
+        clean_pin = pincode.strip()
+        if len(clean_pin) != 6 or not clean_pin.isdigit():
+            raise BusinessRuleException(
+                message="Enter a valid 6-digit PIN code.",
+                error_code="INVALID_PINCODE",
+            )
+
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.get(f"https://api.postalpincode.in/pincode/{clean_pin}")
+                resp.raise_for_status()
+                payload = resp.json()
+        except httpx.HTTPError as exc:
+            raise BusinessRuleException(
+                message="Unable to reach India Post PIN code service right now.",
+                error_code="PINCODE_SERVICE_UNAVAILABLE",
+            ) from exc
+
+        if not isinstance(payload, list) or not payload:
+            raise NotFoundException(
+                message="No address details found for this PIN code.",
+                error_code="PINCODE_NOT_FOUND",
+            )
+
+        first = payload[0]
+        if first.get("Status") != "Success" or not first.get("PostOffice"):
+            raise NotFoundException(
+                message="No post office found for this PIN code.",
+                error_code="PINCODE_NOT_FOUND",
+            )
+
+        offices: list[PincodePostOfficeItem] = []
+        for po in first["PostOffice"]:
+            name = str(po.get("Name") or "").strip()
+            district = str(po.get("District") or "").strip()
+            state = str(po.get("State") or "").strip()
+            block_raw = str(po.get("Block") or "").strip()
+            block = None if block_raw in {"", "NA"} else block_raw
+            if name and district and state:
+                offices.append(
+                    PincodePostOfficeItem(
+                        name=name,
+                        block=block,
+                        district=district,
+                        state=state,
+                    )
+                )
+
+        if not offices:
+            raise NotFoundException(
+                message="No post office found for this PIN code.",
+                error_code="PINCODE_NOT_FOUND",
+            )
+
+        return PincodeLookupResponse(
+            pincode=clean_pin,
+            city=offices[0].district,
+            state=offices[0].state,
+            post_offices=offices,
+        )
 
     async def update_owner_profile(
         self,
@@ -1592,3 +1902,496 @@ class OwnerService:
             "phone": current_user.phone,
             "email": current_user.email,
         }
+
+    async def lookup_by_phone(
+        self,
+        current_user: User,
+        phone: str,
+    ) -> PucPhoneLookupResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+
+        digits = "".join(ch for ch in phone if ch.isdigit())
+        if len(digits) < 10:
+            return PucPhoneLookupResponse(found=False, vehicles=[])
+
+        last10 = digits[-10:]
+        customer, records = await self.repo.lookup_puc_history_by_phone(org.id, last10)
+        if customer is None and not records:
+            return PucPhoneLookupResponse(found=False, vehicles=[])
+
+        customer_name = (
+            customer.name if customer else (records[0].customer_name if records else None)
+        )
+        customer_phone = (
+            customer.phone if customer else (records[0].customer_phone if records else None)
+        )
+
+        vehicles_by_rc: dict[str, PucLinkedVehicleOption] = {}
+        for rec in records:
+            rc = rec.rc_number.strip().upper()
+            if rc not in vehicles_by_rc:
+                vehicles_by_rc[rc] = PucLinkedVehicleOption(
+                    rc_number=rc,
+                    vehicle_type=rec.vehicle_type,
+                    bs_norm=rec.bs_norm,
+                    fuel_type=rec.fuel_type,
+                    centre_id=rec.centre_id,
+                    test_fee=float(rec.test_fee),
+                )
+
+        if customer and customer.linked_rc_numbers:
+            for raw_rc in customer.linked_rc_numbers.split(","):
+                rc = raw_rc.strip().upper()
+                if rc and rc not in vehicles_by_rc:
+                    vehicles_by_rc[rc] = PucLinkedVehicleOption(
+                        rc_number=rc,
+                        vehicle_type="Car / LMV",
+                        bs_norm="BS VI",
+                        fuel_type="Petrol",
+                        centre_id=customer.centre_id,
+                        test_fee=150.0,
+                    )
+
+        return PucPhoneLookupResponse(
+            found=True,
+            customer_name=customer_name,
+            customer_phone=customer_phone,
+            vehicles=list(vehicles_by_rc.values()),
+        )
+
+    async def extract_puc_ocr(
+        self,
+        current_user: User,
+        *,
+        filename: str,
+        content: bytes,
+    ) -> PucOcrExtractResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+
+        if not content:
+            raise BusinessRuleException("Uploaded certificate file is empty.")
+        if len(content) > 10 * 1024 * 1024:
+            raise BusinessRuleException("Certificate file size must be 10 MB or less.")
+
+        raw_text = await asyncio.to_thread(extract_text_from_certificate, filename, content)
+        parsed = parse_puc_certificate_text(raw_text)
+        return PucOcrExtractResponse(**parsed)
+
+    def _map_enquiry(
+        self,
+        enq: InsuranceEnquiry,
+        centre_name: str | None = None,
+        *,
+        linked_phones: set[str] | None = None,
+        linked_rcs: set[str] | None = None,
+    ) -> InsuranceEnquiryResponse:
+        ref_now = utc_now()
+        closed_statuses = {"Converted", "Closed", "Lost"}
+        is_overdue = bool(
+            enq.status not in closed_statuses
+            and enq.followup_at is not None
+            and enq.followup_at < ref_now
+        )
+        raw_activities = enq.activities if isinstance(enq.activities, list) else []
+        raw_quotations = enq.quotations if isinstance(enq.quotations, list) else []
+        return InsuranceEnquiryResponse(
+            id=enq.id,
+            code=enq.code,
+            centre_id=enq.centre_id,
+            centre_name=centre_name or (enq.centre.name if enq.centre else ""),
+            customer_name=enq.customer_name,
+            customer_phone=enq.customer_phone,
+            rc_number=enq.rc_number,
+            enquiry_type=enq.enquiry_type,
+            source=enq.source,
+            vehicle_type=enq.vehicle_type,
+            fuel_type=enq.fuel_type,
+            assigned_to=enq.assigned_to,
+            followup_at=enq.followup_at,
+            status=enq.status,
+            is_overdue=is_overdue,
+            notes=enq.notes,
+            has_linked_customer=bool(linked_phones and enq.customer_phone in linked_phones),
+            has_linked_vehicle=bool(linked_rcs and enq.rc_number.upper() in linked_rcs),
+            activities=[InsuranceActivityItem.model_validate(a) for a in raw_activities],
+            quotations=[InsuranceQuotationItem.model_validate(q) for q in raw_quotations],
+            created_at=enq.created_at,
+        )
+
+    def _map_policy(
+        self, pol: InsurancePolicy, centre_name: str | None = None
+    ) -> InsurancePolicyResponse:
+        return InsurancePolicyResponse(
+            id=pol.id,
+            centre_id=pol.centre_id,
+            centre_name=centre_name or (pol.centre.name if pol.centre else ""),
+            customer_name=pol.customer_name,
+            customer_phone=pol.customer_phone,
+            rc_number=pol.rc_number,
+            insurer=pol.insurer,
+            policy_number=pol.policy_number,
+            policy_type=pol.policy_type,
+            premium_amount=float(pol.premium_amount),
+            expiry_date=pol.expiry_date,
+            status=pol.status,
+            notes=pol.notes,
+        )
+
+    async def get_insurance_overview(
+        self,
+        current_user: User,
+        *,
+        centre_id: uuid.UUID | None = None,
+    ) -> InsuranceOverviewResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+
+        if centre_id is not None:
+            owned_centre = await self.repo.get_owned_centre(org.id, centre_id)
+            if owned_centre is None:
+                raise NotFoundException("Centre not found in your organisation.")
+
+        enquiries = await self.repo.list_insurance_enquiries(org.id, centre_id=centre_id)
+        policies = await self.repo.list_insurance_policies(org.id, centre_id=centre_id)
+        assignments = await self.repo.get_org_staff_assignments(org.id)
+        staff_names = sorted(
+            {current_user.name, *(a.user.name for a in assignments if a.user is not None)}
+        )
+
+        cust_bundle = await self.repo.list_customers(org.id, page=1, page_size=500)
+        linked_phones = {c.phone for c in cust_bundle["rows"]}
+        linked_rcs = {
+            pr.rc_number.upper() for prs in cust_bundle["puc_by_phone"].values() for pr in prs
+        }
+
+        now = utc_now()
+        today_date = now.date()
+        week_ago = now - timedelta(days=7)
+        in_30_days = today_date + timedelta(days=30)
+
+        mapped_enquiries = [
+            self._map_enquiry(e, linked_phones=linked_phones, linked_rcs=linked_rcs)
+            for e in enquiries
+        ]
+        mapped_policies = [self._map_policy(p) for p in policies]
+
+        open_statuses = {"New", "Contacted", "Quote Shared", "Follow-up", "Open"}
+        open_enquiries = [e for e in mapped_enquiries if e.status in open_statuses]
+        new_this_week = sum(1 for e in enquiries if e.created_at >= week_ago)
+        followups_today = [
+            e
+            for e in open_enquiries
+            if e.followup_at is not None and e.followup_at.date() <= today_date
+        ]
+        overdue_count = sum(1 for e in open_enquiries if e.is_overdue)
+
+        active_policies = [p for p in mapped_policies if p.status == "Active"]
+        upcoming_renewals = [
+            p for p in active_policies if today_date <= p.expiry_date <= in_30_days
+        ]
+
+        # Monthly conversion series
+        buckets: dict[str, dict[str, int]] = {}
+        for e in sorted(enquiries, key=lambda x: x.created_at):
+            m_lbl = e.created_at.strftime("%b")
+            b = buckets.setdefault(m_lbl, {"enquiries": 0, "converted": 0})
+            b["enquiries"] += 1
+            if e.status == "Converted":
+                b["converted"] += 1
+
+        conversion_series = [
+            InsuranceConversionPoint(
+                month=m,
+                enquiries=vals["enquiries"],
+                converted=vals["converted"],
+            )
+            for m, vals in buckets.items()
+        ]
+
+        centres = [
+            OwnerCentreOption(
+                id=c.id,
+                code=c.code,
+                name=c.name,
+                district=c.district,
+                status=c.status,
+            )
+            for c in org.centres
+        ]
+
+        return InsuranceOverviewResponse(
+            centres=centres,
+            staff_names=staff_names,
+            open_enquiries_count=len(open_enquiries),
+            new_enquiries_this_week=new_this_week,
+            followups_today_count=len(followups_today),
+            overdue_followups_count=overdue_count,
+            active_policies_count=len(active_policies),
+            upcoming_renewals_count=len(upcoming_renewals),
+            conversion_series=conversion_series,
+            pending_followups=followups_today[:6] if followups_today else open_enquiries[:6],
+            upcoming_renewals=upcoming_renewals[:8],
+            enquiries=mapped_enquiries,
+            policies=mapped_policies,
+        )
+
+    async def create_insurance_enquiry(
+        self,
+        current_user: User,
+        payload: InsuranceEnquiryCreateRequest,
+    ) -> InsuranceEnquiryResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+
+        centre = await self.repo.get_owned_centre(org.id, payload.centre_id)
+        if centre is None:
+            raise NotFoundException("Centre not found in your organisation.")
+
+        existing = await self.repo.list_insurance_enquiries(org.id)
+        next_code = f"ENQ-{len(existing) + 1:04d}"
+        now = utc_now()
+        initial_activity = {
+            "id": uuid.uuid4().hex[:12],
+            "kind": "note",
+            "actor": current_user.name,
+            "message": f"Enquiry created ({payload.source}).",
+            "created_at": now.isoformat(),
+        }
+
+        enquiry = InsuranceEnquiry(
+            organisation_id=org.id,
+            centre_id=centre.id,
+            code=next_code,
+            customer_name=payload.customer_name.strip(),
+            customer_phone=payload.customer_phone.strip(),
+            rc_number=payload.rc_number.strip().upper(),
+            enquiry_type=payload.enquiry_type,
+            source=payload.source,
+            vehicle_type=payload.vehicle_type,
+            fuel_type=payload.fuel_type,
+            assigned_to=payload.assigned_to.strip() if payload.assigned_to else None,
+            followup_at=payload.followup_at or now,
+            status="New",
+            notes=payload.notes.strip() if payload.notes else None,
+            activities=[initial_activity],
+            quotations=[],
+        )
+        self.session.add(enquiry)
+        await self.session.commit()
+        await self.session.refresh(enquiry)
+        return self._map_enquiry(enquiry, centre_name=centre.name)
+
+    async def update_insurance_enquiry_status(
+        self,
+        current_user: User,
+        enquiry_id: uuid.UUID,
+        payload: InsuranceEnquiryStatusRequest,
+    ) -> InsuranceEnquiryResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+
+        enquiry = await self.repo.get_owned_enquiry(org.id, enquiry_id)
+        if enquiry is None:
+            raise NotFoundException("Insurance enquiry not found.")
+
+        changes: list[str] = []
+        if payload.status is not None and payload.status != enquiry.status:
+            enquiry.status = payload.status
+            changes.append(f"Status changed to {payload.status}")
+        if payload.assigned_to is not None:
+            clean_staff = payload.assigned_to.strip() or None
+            if clean_staff != enquiry.assigned_to:
+                enquiry.assigned_to = clean_staff
+                changes.append(f"Assigned to {clean_staff or 'Unassigned'}")
+        if payload.followup_at is not None:
+            enquiry.followup_at = payload.followup_at
+            changes.append(
+                f"Follow-up rescheduled to {payload.followup_at.strftime('%d %b %Y, %I:%M %p')}"
+            )
+
+        msg = payload.remark.strip() if payload.remark else "; ".join(changes)
+        if msg:
+            existing_acts = list(enquiry.activities) if isinstance(enquiry.activities, list) else []
+            existing_acts.insert(
+                0,
+                {
+                    "id": uuid.uuid4().hex[:12],
+                    "kind": "note",
+                    "actor": current_user.name,
+                    "message": msg,
+                    "created_at": utc_now().isoformat(),
+                },
+            )
+            enquiry.activities = existing_acts
+
+        await self.session.commit()
+        await self.session.refresh(enquiry)
+        return self._map_enquiry(enquiry)
+
+    async def add_enquiry_activity(
+        self,
+        current_user: User,
+        enquiry_id: uuid.UUID,
+        payload: InsuranceActivityCreateRequest,
+    ) -> InsuranceEnquiryResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        enquiry = await self.repo.get_owned_enquiry(org.id, enquiry_id)
+        if enquiry is None:
+            raise NotFoundException("Insurance enquiry not found.")
+
+        existing_acts = list(enquiry.activities) if isinstance(enquiry.activities, list) else []
+        existing_acts.insert(
+            0,
+            {
+                "id": uuid.uuid4().hex[:12],
+                "kind": payload.kind,
+                "actor": payload.actor.strip() if payload.actor else current_user.name,
+                "message": payload.message.strip(),
+                "created_at": utc_now().isoformat(),
+            },
+        )
+        enquiry.activities = existing_acts
+        if enquiry.status == "New" and payload.kind in {"call", "whatsapp"}:
+            enquiry.status = "Contacted"
+
+        await self.session.commit()
+        await self.session.refresh(enquiry)
+        return self._map_enquiry(enquiry)
+
+    async def upload_enquiry_quotation(
+        self,
+        current_user: User,
+        enquiry_id: uuid.UUID,
+        file: UploadFile,
+    ) -> InsuranceEnquiryResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        enquiry = await self.repo.get_owned_enquiry(org.id, enquiry_id)
+        if enquiry is None:
+            raise NotFoundException("Insurance enquiry not found.")
+
+        allowed = {
+            "application/pdf": ".pdf",
+            "image/png": ".png",
+            "image/jpeg": ".jpg",
+            "image/jpg": ".jpg",
+            "image/webp": ".webp",
+        }
+        ext = allowed.get((file.content_type or "").lower())
+        if ext is None:
+            raise BusinessRuleException(
+                message="Only PDF, PNG, JPG, or WEBP quotation files are supported.",
+                error_code="INVALID_QUOTATION_TYPE",
+            )
+
+        raw = await file.read()
+        if not raw or len(raw) > 5 * 1024 * 1024:
+            raise BusinessRuleException(
+                message="Quotation file must be between 1 byte and 5 MB.",
+                error_code="INVALID_QUOTATION_SIZE",
+            )
+
+        quotes_dir = Path(__file__).resolve().parents[3] / "uploads" / "quotations"
+        quotes_dir.mkdir(parents=True, exist_ok=True)
+        stored_name = f"{enquiry.id}_{uuid.uuid4().hex[:10]}{ext}"
+        (quotes_dir / stored_name).write_bytes(raw)
+        file_url = f"/api/v1/owner/uploads/quotations/{stored_name}"
+
+        now_iso = utc_now().isoformat()
+        display_name = Path(file.filename or f"Quotation{ext}").name
+        existing_quotes = list(enquiry.quotations) if isinstance(enquiry.quotations, list) else []
+        existing_quotes.insert(
+            0,
+            {
+                "id": uuid.uuid4().hex[:12],
+                "filename": display_name,
+                "file_url": file_url,
+                "uploaded_at": now_iso,
+            },
+        )
+        enquiry.quotations = existing_quotes
+
+        existing_acts = list(enquiry.activities) if isinstance(enquiry.activities, list) else []
+        existing_acts.insert(
+            0,
+            {
+                "id": uuid.uuid4().hex[:12],
+                "kind": "quote",
+                "actor": current_user.name,
+                "message": f"Quotation attached: {display_name}",
+                "created_at": now_iso,
+            },
+        )
+        enquiry.activities = existing_acts
+        if enquiry.status in {"New", "Contacted", "Open"}:
+            enquiry.status = "Quote Shared"
+
+        await self.session.commit()
+        await self.session.refresh(enquiry)
+        return self._map_enquiry(enquiry)
+
+    async def create_insurance_policy(
+        self,
+        current_user: User,
+        payload: InsurancePolicyCreateRequest,
+    ) -> InsurancePolicyResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+
+        centre = await self.repo.get_owned_centre(org.id, payload.centre_id)
+        if centre is None:
+            raise NotFoundException("Centre not found in your organisation.")
+
+        policy = InsurancePolicy(
+            organisation_id=org.id,
+            centre_id=centre.id,
+            customer_name=payload.customer_name.strip(),
+            customer_phone=payload.customer_phone.strip(),
+            rc_number=payload.rc_number.strip().upper(),
+            insurer=payload.insurer.strip(),
+            policy_number=payload.policy_number.strip() if payload.policy_number else None,
+            policy_type=payload.policy_type.strip(),
+            premium_amount=payload.premium_amount,
+            expiry_date=payload.expiry_date,
+            status="Active" if payload.expiry_date >= utc_now().date() else "Expired",
+            notes=payload.notes.strip() if payload.notes else None,
+        )
+        self.session.add(policy)
+        await self.session.commit()
+        await self.session.refresh(policy)
+        return self._map_policy(policy, centre_name=centre.name)

@@ -13,6 +13,8 @@ from app.modules.owner.models import (
     CustomerProfile,
     DailyClosing,
     FinanceTransaction,
+    InsuranceEnquiry,
+    InsurancePolicy,
     OwnerSetting,
     PucRecord,
 )
@@ -620,6 +622,53 @@ class OwnerRepository:
         )
         return (await self.session.execute(stmt)).scalar_one_or_none()
 
+    async def get_owned_customer_by_phone(
+        self, organisation_id: uuid.UUID, phone: str
+    ) -> CustomerProfile | None:
+        """Fetch a customer profile in the organisation by phone number."""
+        stmt = (
+            select(CustomerProfile)
+            .where(
+                CustomerProfile.organisation_id == organisation_id,
+                CustomerProfile.phone == phone,
+            )
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def lookup_puc_history_by_phone(
+        self, organisation_id: uuid.UUID, last10: str
+    ) -> tuple[CustomerProfile | None, list[PucRecord]]:
+        """Find customer profile and recent PUC records matching the last 10 phone digits."""
+        suffix_pattern = f"%{last10}"
+        customer = (
+            await self.session.execute(
+                select(CustomerProfile)
+                .where(
+                    CustomerProfile.organisation_id == organisation_id,
+                    CustomerProfile.phone.ilike(suffix_pattern),
+                )
+                .order_by(CustomerProfile.updated_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+        records = list(
+            (
+                await self.session.execute(
+                    select(PucRecord)
+                    .where(
+                        PucRecord.organisation_id == organisation_id,
+                        PucRecord.customer_phone.ilike(suffix_pattern),
+                    )
+                    .order_by(PucRecord.tested_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return customer, records
+
     async def list_renewals(
         self,
         organisation_id: uuid.UUID,
@@ -737,6 +786,33 @@ class OwnerRepository:
         self.session.add(created)
         return created
 
+    async def get_user_organisation(self, user_id: uuid.UUID) -> tuple[Organisation | None, bool]:
+        """Resolve organisation for an owner or an assigned centre staff member."""
+        owned = await self.get_owned_organisation(user_id)
+        if owned is not None:
+            return owned, True
+
+        stmt = (
+            select(Organisation)
+            .join(Centre, Centre.organisation_id == Organisation.id)
+            .join(CentreStaff, CentreStaff.centre_id == Centre.id)
+            .where(CentreStaff.user_id == user_id, CentreStaff.is_active.is_(True))
+            .options(selectinload(Organisation.centres))
+            .limit(1)
+        )
+        staff_org = (await self.session.execute(stmt)).scalar_one_or_none()
+        return staff_org, False
+
+    async def get_superadmin_contact(self) -> User | None:
+        """Fetch primary active Super Admin user for renewal support contact details."""
+        stmt = (
+            select(User)
+            .where(User.is_superadmin.is_(True), User.is_active.is_(True))
+            .order_by(User.created_at.asc())
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
     async def get_latest_subscription(self, organisation_id: uuid.UUID) -> Subscription | None:
         """Fetch the latest subscription for an organisation."""
         stmt = (
@@ -745,5 +821,55 @@ class OwnerRepository:
             .options(selectinload(Subscription.plan))
             .order_by(Subscription.created_at.desc())
             .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def list_insurance_enquiries(
+        self,
+        organisation_id: uuid.UUID,
+        *,
+        centre_id: uuid.UUID | None = None,
+    ) -> list[InsuranceEnquiry]:
+        """List insurance enquiries for an organisation."""
+        filters = [InsuranceEnquiry.organisation_id == organisation_id]
+        if centre_id is not None:
+            filters.append(InsuranceEnquiry.centre_id == centre_id)
+        stmt = (
+            select(InsuranceEnquiry)
+            .where(*filters)
+            .options(selectinload(InsuranceEnquiry.centre))
+            .order_by(InsuranceEnquiry.created_at.desc())
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def list_insurance_policies(
+        self,
+        organisation_id: uuid.UUID,
+        *,
+        centre_id: uuid.UUID | None = None,
+    ) -> list[InsurancePolicy]:
+        """List insurance policies for an organisation."""
+        filters = [InsurancePolicy.organisation_id == organisation_id]
+        if centre_id is not None:
+            filters.append(InsurancePolicy.centre_id == centre_id)
+        stmt = (
+            select(InsurancePolicy)
+            .where(*filters)
+            .options(selectinload(InsurancePolicy.centre))
+            .order_by(InsurancePolicy.expiry_date.asc())
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def get_owned_enquiry(
+        self, organisation_id: uuid.UUID, enquiry_id: uuid.UUID
+    ) -> InsuranceEnquiry | None:
+        """Fetch an insurance enquiry belonging to the owner's organisation."""
+        stmt = (
+            select(InsuranceEnquiry)
+            .where(
+                InsuranceEnquiry.id == enquiry_id,
+                InsuranceEnquiry.organisation_id == organisation_id,
+            )
+            .options(selectinload(InsuranceEnquiry.centre))
         )
         return (await self.session.execute(stmt)).scalar_one_or_none()

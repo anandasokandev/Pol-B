@@ -23,6 +23,7 @@ class Plan(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     slug: Mapped[str] = mapped_column(String(50), unique=True, index=True, nullable=False)
     name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False)
+    pricing_model: Mapped[str] = mapped_column(String(20), default="Flat", nullable=False)
     monthly_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
     yearly_price: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
     is_custom: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

@@ -3,7 +3,7 @@
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Numeric, String, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -230,3 +230,75 @@ class OwnerSetting(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     data: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
 
     organisation: Mapped["Organisation"] = relationship()
+
+
+class InsuranceEnquiry(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Customer vehicle insurance enquiry and follow-up record."""
+
+    __tablename__ = "insurance_enquiries"
+
+    organisation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organisations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    centre_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("centres.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    customer_name: Mapped[str] = mapped_column(String(150), nullable=False)
+    customer_phone: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
+    rc_number: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
+    code: Mapped[str] = mapped_column(String(24), default="ENQ-0001", index=True, nullable=False)
+    enquiry_type: Mapped[str] = mapped_column(String(30), default="New Policy", nullable=False)
+    source: Mapped[str] = mapped_column(String(50), default="Direct", nullable=False)
+    vehicle_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    fuel_type: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    assigned_to: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    followup_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    status: Mapped[str] = mapped_column(String(20), default="New", index=True, nullable=False)
+    notes: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    activities: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list, nullable=False)
+    quotations: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list, nullable=False)
+
+    organisation: Mapped["Organisation"] = relationship()
+    centre: Mapped["Centre"] = relationship()
+
+
+class InsurancePolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Active or historical motor insurance policy."""
+
+    __tablename__ = "insurance_policies"
+
+    organisation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organisations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    centre_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("centres.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    customer_name: Mapped[str] = mapped_column(String(150), nullable=False)
+    customer_phone: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
+    rc_number: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
+    insurer: Mapped[str] = mapped_column(String(120), nullable=False)
+    policy_number: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    policy_type: Mapped[str] = mapped_column(String(40), default="Comprehensive", nullable=False)
+    premium_amount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), default=Decimal("0.00"), nullable=False
+    )
+    expiry_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="Active", index=True, nullable=False)
+    notes: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    organisation: Mapped["Organisation"] = relationship()
+    centre: Mapped["Centre"] = relationship()
