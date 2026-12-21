@@ -1,0 +1,1594 @@
+"""Business logic for Organisation Owner overview and PUC record entry."""
+
+import math
+import secrets
+import uuid
+from datetime import date, timedelta
+from decimal import Decimal
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.common.utils import utc_now
+from app.core.exceptions import (
+    BusinessRuleException,
+    DuplicateRecordException,
+    ForbiddenException,
+    NotFoundException,
+)
+from app.core.security import hash_password
+from app.modules.owner.models import (
+    BillRecord,
+    CustomerProfile,
+    DailyClosing,
+    FinanceTransaction,
+    PucRecord,
+)
+from app.modules.owner.repository import OwnerRepository
+from app.modules.owner.schemas import (
+    BillCollectRequest,
+    BillCreateRequest,
+    BillListResponse,
+    BillResponse,
+    CustomerCreateRequest,
+    CustomerListResponse,
+    CustomerResponse,
+    CustomerUpdateRequest,
+    DailyClosingConfirmRequest,
+    DailyClosingSummary,
+    FinanceTransactionCreateRequest,
+    FinanceTransactionResponse,
+    OwnerCentreCreateRequest,
+    OwnerCentreDetailResponse,
+    OwnerCentreListResponse,
+    OwnerCentreOption,
+    OwnerCentrePerformanceRow,
+    OwnerCentreStatusRequest,
+    OwnerCentreUpdateRequest,
+    OwnerFinanceOverviewResponse,
+    OwnerIncomeExpensePoint,
+    OwnerOverviewResponse,
+    OwnerProfileUpdateRequest,
+    OwnerReportsResponse,
+    OwnerSettingSaveRequest,
+    OwnerSettingsBundleResponse,
+    OwnerSettingSectionResponse,
+    OwnerStaffCentreBadge,
+    OwnerStaffCreateRequest,
+    OwnerStaffListResponse,
+    OwnerStaffMemberResponse,
+    OwnerStaffStatusRequest,
+    OwnerStaffUpdateRequest,
+    OwnerSubscriptionInfo,
+    OwnerVehicleCategorySlice,
+    PucRecordCreateRequest,
+    PucRecordListResponse,
+    PucRecordResponse,
+    RenewalFollowupUpdateRequest,
+    RenewalItemResponse,
+    RenewalListResponse,
+)
+from app.modules.superadmin.models import Centre, CentreStaff
+from app.modules.users.models import User
+
+
+class OwnerService:
+    """Service layer for organisation-owner scoped operations."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+        self.repo = OwnerRepository(session)
+
+    def _map_record(self, rec: PucRecord, centre_name: str | None = None) -> PucRecordResponse:
+        return PucRecordResponse(
+            id=rec.id,
+            centre_id=rec.centre_id,
+            centre_name=centre_name or (rec.centre.name if rec.centre else ""),
+            customer_name=rec.customer_name,
+            customer_phone=rec.customer_phone,
+            rc_number=rec.rc_number,
+            vehicle_type=rec.vehicle_type,
+            bs_norm=rec.bs_norm,
+            fuel_type=rec.fuel_type,
+            certificate_number=rec.certificate_number,
+            test_fee=float(rec.test_fee),
+            status=rec.status,
+            tested_at=rec.tested_at,
+            valid_until=rec.valid_until,
+            notes=rec.notes,
+        )
+
+    async def get_overview(
+        self,
+        current_user: User,
+        *,
+        centre_id: uuid.UUID | None = None,
+    ) -> OwnerOverviewResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+
+        if centre_id is not None:
+            owned_centre = await self.repo.get_owned_centre(org.id, centre_id)
+            if owned_centre is None:
+                raise NotFoundException("Centre not found in your organisation.")
+
+        stats = await self.repo.get_overview_stats(org.id, centre_id=centre_id)
+        centres = [
+            OwnerCentreOption(
+                id=c.id,
+                code=c.code,
+                name=c.name,
+                district=c.district,
+                status=c.status,
+            )
+            for c in org.centres
+        ]
+
+        return OwnerOverviewResponse(
+            organisation_id=org.id,
+            organisation_name=org.name,
+            centres=centres,
+            tests_count=stats["tests_count"],
+            pass_rate_pct=stats["pass_rate_pct"],
+            collections_total=stats["collections_total"],
+            renewals_due_count=stats["renewals_due_count"],
+            surplus_total=stats["surplus_total"],
+            activity_series=[],
+            recent_records=[self._map_record(r) for r in stats["recent"]],
+        )
+
+    async def create_puc_record(
+        self,
+        current_user: User,
+        payload: PucRecordCreateRequest,
+    ) -> PucRecordResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+
+        centre = await self.repo.get_owned_centre(org.id, payload.centre_id)
+        if centre is None:
+            raise NotFoundException("Selected centre does not belong to your organisation.")
+
+        now = utc_now()
+        valid_until = payload.valid_until or (now + timedelta(days=180))
+
+        record = PucRecord(
+            organisation_id=org.id,
+            centre_id=centre.id,
+            customer_name=payload.customer_name.strip(),
+            customer_phone=payload.customer_phone.strip(),
+            rc_number=payload.rc_number.strip().upper(),
+            vehicle_type=payload.vehicle_type.strip(),
+            bs_norm=payload.bs_norm.strip(),
+            fuel_type=payload.fuel_type.strip() if payload.fuel_type else None,
+            certificate_number=(
+                payload.certificate_number.strip() if payload.certificate_number else None
+            ),
+            test_fee=payload.test_fee,
+            status=payload.status,
+            tested_at=now,
+            valid_until=valid_until,
+            notes=payload.notes.strip() if payload.notes else None,
+        )
+        self.session.add(record)
+        centre.puc_records_count = (centre.puc_records_count or 0) + 1
+        centre.last_active_at = now
+        await self.session.commit()
+        await self.session.refresh(record)
+        return self._map_record(record, centre_name=centre.name)
+
+    async def list_puc_records(
+        self,
+        current_user: User,
+        *,
+        search: str | None = None,
+        centre_id: uuid.UUID | None = None,
+        status: str | None = None,
+        date_range: str | None = None,
+        page: int = 1,
+        page_size: int = 10,
+    ) -> PucRecordListResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+
+        if centre_id is not None:
+            owned_centre = await self.repo.get_owned_centre(org.id, centre_id)
+            if owned_centre is None:
+                raise NotFoundException("Centre not found in your organisation.")
+
+        rows, total = await self.repo.list_puc_records(
+            org.id,
+            search=search,
+            centre_id=centre_id,
+            status=status,
+            date_range=date_range,
+            page=page,
+            page_size=page_size,
+        )
+        centres = [
+            OwnerCentreOption(
+                id=c.id,
+                code=c.code,
+                name=c.name,
+                district=c.district,
+                status=c.status,
+            )
+            for c in org.centres
+        ]
+        total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
+
+        return PucRecordListResponse(
+            items=[self._map_record(r) for r in rows],
+            centres=centres,
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
+        )
+
+    async def delete_puc_record(self, current_user: User, record_id: uuid.UUID) -> None:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        record = await self.repo.get_owned_record(org.id, record_id)
+        if record is None:
+            raise NotFoundException("PUC record not found.")
+
+        if record.centre and (record.centre.puc_records_count or 0) > 0:
+            record.centre.puc_records_count -= 1
+
+        await self.session.delete(record)
+        await self.session.commit()
+
+    def _map_centre(
+        self, centre: Centre, staff_count: int | None = None
+    ) -> OwnerCentreDetailResponse:
+        computed_staff = (
+            staff_count
+            if staff_count is not None
+            else sum(1 for s in centre.staff_assignments if s.is_active)
+        )
+        return OwnerCentreDetailResponse(
+            id=centre.id,
+            code=centre.code,
+            name=centre.name,
+            district=centre.district,
+            address=centre.address,
+            phone=centre.phone,
+            status=centre.status,
+            staff_count=computed_staff,
+            puc_records_count=centre.puc_records_count,
+            created_at=centre.created_at,
+        )
+
+    async def list_centres(
+        self,
+        current_user: User,
+        *,
+        search: str | None = None,
+        status: str | None = None,
+    ) -> OwnerCentreListResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        rows, total_count, active_count, inactive_count = await self.repo.list_owned_centres(
+            org.id,
+            search=search,
+            status=status,
+        )
+        return OwnerCentreListResponse(
+            items=[self._map_centre(c) for c in rows],
+            total_count=total_count,
+            active_count=active_count,
+            inactive_count=inactive_count,
+        )
+
+    async def create_centre(
+        self,
+        current_user: User,
+        payload: OwnerCentreCreateRequest,
+    ) -> OwnerCentreDetailResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+
+        if payload.code and payload.code.strip():
+            code = payload.code.strip().upper()
+            existing = await self.repo.get_centre_by_code(code)
+            if existing is not None:
+                raise DuplicateRecordException(
+                    message=f"Centre code '{code}' is already in use.",
+                    error_code="CENTRE_CODE_CONFLICT",
+                )
+        else:
+            seq = len(org.centres) + 1
+            code = f"PUC-{str(seq).zfill(3)}"
+            while await self.repo.get_centre_by_code(code) is not None:
+                seq += 1
+                code = f"PUC-{str(seq).zfill(3)}"
+
+        centre = Centre(
+            code=code,
+            name=payload.name.strip(),
+            organisation_id=org.id,
+            district=payload.district.strip(),
+            address=payload.address.strip(),
+            phone=payload.phone.strip(),
+            status="Active",
+        )
+        self.session.add(centre)
+        await self.session.commit()
+        await self.session.refresh(centre)
+        return self._map_centre(centre, staff_count=0)
+
+    async def update_centre(
+        self,
+        current_user: User,
+        centre_id: uuid.UUID,
+        payload: OwnerCentreUpdateRequest,
+    ) -> OwnerCentreDetailResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        centre = await self.repo.get_owned_centre(org.id, centre_id)
+        if centre is None:
+            raise NotFoundException("Centre not found in your organisation.")
+
+        centre.name = payload.name.strip()
+        centre.district = payload.district.strip()
+        centre.address = payload.address.strip()
+        centre.phone = payload.phone.strip()
+        await self.session.commit()
+        await self.session.refresh(centre)
+        rows, _, _, _ = await self.repo.list_owned_centres(org.id)
+        refreshed = next((c for c in rows if c.id == centre.id), None)
+        return self._map_centre(refreshed or centre, staff_count=0 if refreshed is None else None)
+
+    async def update_centre_status(
+        self,
+        current_user: User,
+        centre_id: uuid.UUID,
+        payload: OwnerCentreStatusRequest,
+    ) -> OwnerCentreDetailResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        centre = await self.repo.get_owned_centre(org.id, centre_id)
+        if centre is None:
+            raise NotFoundException("Centre not found in your organisation.")
+
+        centre.status = payload.status
+        await self.session.commit()
+        await self.session.refresh(centre)
+        rows, _, _, _ = await self.repo.list_owned_centres(org.id)
+        refreshed = next((c for c in rows if c.id == centre.id), None)
+        return self._map_centre(refreshed or centre, staff_count=0 if refreshed is None else None)
+
+    def _build_staff_members(
+        self,
+        owner_user: User,
+        assignments: list[CentreStaff],
+    ) -> list[OwnerStaffMemberResponse]:
+        grouped: dict[uuid.UUID, list[CentreStaff]] = {}
+        for row in assignments:
+            if row.user is None:
+                continue
+            grouped.setdefault(row.user_id, []).append(row)
+
+        members: list[OwnerStaffMemberResponse] = [
+            OwnerStaffMemberResponse(
+                id=owner_user.id,
+                name=owner_user.name,
+                phone=owner_user.phone,
+                role="Owner",
+                assigned_centres=[],
+                all_centres=True,
+                status="Active" if owner_user.is_active else "Inactive",
+                last_active_at=owner_user.last_login_at,
+            )
+        ]
+
+        for uid, rows in grouped.items():
+            if uid == owner_user.id:
+                continue
+            staff_user = rows[0].user
+            if staff_user is None:
+                continue
+            any_assignment_active = any(r.is_active for r in rows)
+            if staff_user.is_active and any_assignment_active:
+                status_label = "Active"
+            elif not staff_user.is_active and any_assignment_active:
+                status_label = "Invited"
+            else:
+                status_label = "Inactive"
+
+            centres_list = [
+                OwnerStaffCentreBadge(id=r.centre.id, name=r.centre.name)
+                for r in rows
+                if r.centre is not None
+            ]
+            members.append(
+                OwnerStaffMemberResponse(
+                    id=staff_user.id,
+                    name=staff_user.name,
+                    phone=staff_user.phone,
+                    role=rows[0].role,
+                    assigned_centres=centres_list,
+                    all_centres=False,
+                    status=status_label,
+                    last_active_at=staff_user.last_login_at,
+                )
+            )
+        return members
+
+    async def list_staff(
+        self,
+        current_user: User,
+        *,
+        search: str | None = None,
+        role: str | None = None,
+        centre_id: uuid.UUID | None = None,
+        status: str | None = None,
+    ) -> OwnerStaffListResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        assignments = await self.repo.get_org_staff_assignments(org.id)
+        all_members = self._build_staff_members(current_user, assignments)
+
+        total_count = len(all_members)
+        active_count = sum(1 for m in all_members if m.status == "Active")
+        invited_count = sum(1 for m in all_members if m.status == "Invited")
+        inactive_count = sum(1 for m in all_members if m.status == "Inactive")
+
+        filtered = all_members
+        if status and status != "ALL":
+            filtered = [m for m in filtered if m.status == status]
+        if role and role != "ALL":
+            filtered = [m for m in filtered if m.role == role]
+        if centre_id is not None:
+            filtered = [
+                m
+                for m in filtered
+                if m.all_centres or any(c.id == centre_id for c in m.assigned_centres)
+            ]
+        if search and search.strip():
+            term = search.strip().lower()
+            filtered = [m for m in filtered if term in m.name.lower() or term in m.phone.lower()]
+
+        centres = [
+            OwnerCentreOption(
+                id=c.id,
+                code=c.code,
+                name=c.name,
+                district=c.district,
+                status=c.status,
+            )
+            for c in org.centres
+        ]
+
+        return OwnerStaffListResponse(
+            items=filtered,
+            centres=centres,
+            total_count=total_count,
+            active_count=active_count,
+            invited_count=invited_count,
+            inactive_count=inactive_count,
+        )
+
+    async def create_staff(
+        self,
+        current_user: User,
+        payload: OwnerStaffCreateRequest,
+    ) -> OwnerStaffMemberResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+
+        owned_centre_ids = {c.id: c for c in org.centres}
+        for cid in payload.centre_ids:
+            if cid not in owned_centre_ids:
+                raise NotFoundException("One or more selected centres do not belong to you.")
+
+        clean_phone = payload.phone.strip()
+        existing = await self.repo.get_user_by_phone(clean_phone)
+        if existing is not None:
+            raise DuplicateRecordException(
+                message="A user with this mobile number already exists.",
+                error_code="PHONE_ALREADY_EXISTS",
+            )
+
+        if not payload.invite and not payload.password:
+            raise BusinessRuleException("Password is required when adding active staff.")
+
+        raw_password = payload.password or secrets.token_urlsafe(24)
+        staff_user = User(
+            name=payload.name.strip(),
+            phone=clean_phone,
+            password_hash=hash_password(raw_password),
+            is_superadmin=False,
+            is_active=not payload.invite,
+        )
+        self.session.add(staff_user)
+        await self.session.flush()
+
+        for cid in dict.fromkeys(payload.centre_ids):
+            self.session.add(
+                CentreStaff(
+                    centre_id=cid,
+                    user_id=staff_user.id,
+                    role=payload.role,
+                    is_active=True,
+                )
+            )
+        await self.session.commit()
+
+        return OwnerStaffMemberResponse(
+            id=staff_user.id,
+            name=staff_user.name,
+            phone=staff_user.phone,
+            role=payload.role,
+            assigned_centres=[
+                OwnerStaffCentreBadge(id=cid, name=owned_centre_ids[cid].name)
+                for cid in dict.fromkeys(payload.centre_ids)
+            ],
+            all_centres=False,
+            status="Invited" if payload.invite else "Active",
+            last_active_at=None,
+        )
+
+    async def update_staff(
+        self,
+        current_user: User,
+        staff_user_id: uuid.UUID,
+        payload: OwnerStaffUpdateRequest,
+    ) -> OwnerStaffMemberResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        if staff_user_id == current_user.id:
+            raise BusinessRuleException("Owner account cannot be modified from staff management.")
+
+        owned_centre_ids = {c.id: c for c in org.centres}
+        for cid in payload.centre_ids:
+            if cid not in owned_centre_ids:
+                raise NotFoundException("One or more selected centres do not belong to you.")
+
+        assignments = await self.repo.get_org_staff_assignments(org.id)
+        staff_rows = [r for r in assignments if r.user_id == staff_user_id]
+        if not staff_rows or staff_rows[0].user is None:
+            raise NotFoundException("Staff member not found in your organisation.")
+
+        staff_user = staff_rows[0].user
+        clean_phone = payload.phone.strip()
+        if clean_phone != staff_user.phone:
+            conflict = await self.repo.get_user_by_phone(clean_phone)
+            if conflict is not None:
+                raise DuplicateRecordException(
+                    message="A user with this mobile number already exists.",
+                    error_code="PHONE_ALREADY_EXISTS",
+                )
+
+        staff_user.name = payload.name.strip()
+        staff_user.phone = clean_phone
+
+        current_active_flag = any(r.is_active for r in staff_rows)
+        for row in staff_rows:
+            await self.session.delete(row)
+        await self.session.flush()
+
+        for cid in dict.fromkeys(payload.centre_ids):
+            self.session.add(
+                CentreStaff(
+                    centre_id=cid,
+                    user_id=staff_user.id,
+                    role=payload.role,
+                    is_active=current_active_flag,
+                )
+            )
+        await self.session.commit()
+
+        status_label = (
+            "Active"
+            if staff_user.is_active and current_active_flag
+            else ("Invited" if not staff_user.is_active and current_active_flag else "Inactive")
+        )
+        return OwnerStaffMemberResponse(
+            id=staff_user.id,
+            name=staff_user.name,
+            phone=staff_user.phone,
+            role=payload.role,
+            assigned_centres=[
+                OwnerStaffCentreBadge(id=cid, name=owned_centre_ids[cid].name)
+                for cid in dict.fromkeys(payload.centre_ids)
+            ],
+            all_centres=False,
+            status=status_label,
+            last_active_at=staff_user.last_login_at,
+        )
+
+    async def update_staff_status(
+        self,
+        current_user: User,
+        staff_user_id: uuid.UUID,
+        payload: OwnerStaffStatusRequest,
+    ) -> OwnerStaffMemberResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        if staff_user_id == current_user.id:
+            raise BusinessRuleException("Owner account cannot be deactivated.")
+
+        assignments = await self.repo.get_org_staff_assignments(org.id)
+        staff_rows = [r for r in assignments if r.user_id == staff_user_id]
+        if not staff_rows or staff_rows[0].user is None:
+            raise NotFoundException("Staff member not found in your organisation.")
+
+        staff_user = staff_rows[0].user
+        if payload.status == "Active":
+            staff_user.is_active = True
+            for r in staff_rows:
+                r.is_active = True
+        else:
+            staff_user.is_active = False
+            for r in staff_rows:
+                r.is_active = False
+
+        await self.session.commit()
+        return self._build_staff_members(current_user, staff_rows)[-1]
+
+    async def get_reports(
+        self,
+        current_user: User,
+        *,
+        centre_id: uuid.UUID | None = None,
+        date_range: str | None = None,
+        group_by: str = "Monthly",
+    ) -> OwnerReportsResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+
+        if centre_id is not None:
+            owned_centre = await self.repo.get_owned_centre(org.id, centre_id)
+            if owned_centre is None:
+                raise NotFoundException("Centre not found in your organisation.")
+
+        records = await self.repo.get_records_for_reports(
+            org.id,
+            centre_id=centre_id,
+            date_range=date_range,
+        )
+
+        puc_tests = len(records)
+        passed = sum(1 for r in records if r.status == "Passed")
+        pass_rate_pct = round((passed / puc_tests) * 100, 1) if puc_tests > 0 else 0.0
+        collections_total = round(sum(float(r.test_fee) for r in records), 2)
+        expenses_total = 0.0
+        net_cash_surplus = round(collections_total - expenses_total, 2)
+
+        # Income & expense series
+        buckets: dict[str, float] = {}
+        for r in records:
+            if group_by == "Weekly":
+                label = f"W{r.tested_at.isocalendar().week}"
+            else:
+                label = r.tested_at.strftime("%b")
+            buckets[label] = round(buckets.get(label, 0.0) + float(r.test_fee), 2)
+
+        income_expense_series = [
+            OwnerIncomeExpensePoint(label=lbl, income=val, expenses=0.0)
+            for lbl, val in buckets.items()
+        ]
+
+        # Vehicle categories
+        cat_counts: dict[str, int] = {
+            "Two Wheelers": 0,
+            "Cars": 0,
+            "Three Wheelers": 0,
+            "Other": 0,
+        }
+        for r in records:
+            vt = r.vehicle_type.lower()
+            if "two" in vt or "bike" in vt or "scooter" in vt:
+                cat_counts["Two Wheelers"] += 1
+            elif "car" in vt or "lmv" in vt:
+                cat_counts["Cars"] += 1
+            elif "three" in vt or "auto" in vt:
+                cat_counts["Three Wheelers"] += 1
+            else:
+                cat_counts["Other"] += 1
+
+        vehicle_categories = [
+            OwnerVehicleCategorySlice(
+                category=cat,
+                count=cnt,
+                percentage=round((cnt / puc_tests) * 100, 1) if puc_tests > 0 else 0.0,
+            )
+            for cat, cnt in cat_counts.items()
+        ]
+
+        # Centre-wise performance
+        centres_to_show = (
+            [c for c in org.centres if c.id == centre_id] if centre_id is not None else org.centres
+        )
+        centre_performance: list[OwnerCentrePerformanceRow] = []
+        for c in centres_to_show:
+            c_records = [r for r in records if r.centre_id == c.id]
+            c_tests = len(c_records)
+            c_passed = sum(1 for r in c_records if r.status == "Passed")
+            c_pass_rate = round((c_passed / c_tests) * 100, 1) if c_tests > 0 else 0.0
+            c_collections = round(sum(float(r.test_fee) for r in c_records), 2)
+            centre_performance.append(
+                OwnerCentrePerformanceRow(
+                    centre_id=c.id,
+                    centre_name=c.name,
+                    tests=c_tests,
+                    pass_rate_pct=c_pass_rate,
+                    collections=c_collections,
+                    expenses=0.0,
+                    cash_surplus=c_collections,
+                    renewal_rate_pct=0.0,
+                )
+            )
+
+        centres = [
+            OwnerCentreOption(
+                id=c.id,
+                code=c.code,
+                name=c.name,
+                district=c.district,
+                status=c.status,
+            )
+            for c in org.centres
+        ]
+
+        return OwnerReportsResponse(
+            centres=centres,
+            puc_tests=puc_tests,
+            pass_rate_pct=pass_rate_pct,
+            collections_total=collections_total,
+            expenses_total=expenses_total,
+            net_cash_surplus=net_cash_surplus,
+            renewal_conversion_pct=0.0,
+            income_expense_series=income_expense_series,
+            vehicle_categories=vehicle_categories,
+            centre_performance=centre_performance,
+        )
+
+    async def get_finance_overview(
+        self,
+        current_user: User,
+        *,
+        centre_id: uuid.UUID | None = None,
+        closing_date: date | None = None,
+    ) -> OwnerFinanceOverviewResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+
+        if centre_id is not None:
+            owned_centre = await self.repo.get_owned_centre(org.id, centre_id)
+            if owned_centre is None:
+                raise NotFoundException("Centre not found in your organisation.")
+
+        puc_records = await self.repo.get_records_for_reports(org.id, centre_id=centre_id)
+        manual_txs = await self.repo.list_finance_transactions(org.id, centre_id=centre_id)
+
+        puc_income = sum(float(r.test_fee) for r in puc_records)
+        manual_income = sum(float(t.amount) for t in manual_txs if t.tx_type == "Income")
+        total_income = round(puc_income + manual_income, 2)
+        total_expenses = round(
+            sum(float(t.amount) for t in manual_txs if t.tx_type == "Expense"), 2
+        )
+        net_cash_surplus = round(total_income - total_expenses, 2)
+
+        transactions: list[FinanceTransactionResponse] = [
+            FinanceTransactionResponse(
+                id=str(t.id),
+                centre_id=t.centre_id,
+                centre_name=t.centre.name if t.centre else "",
+                tx_type=t.tx_type,
+                category=t.category,
+                description=t.description,
+                payment_mode=t.payment_mode,
+                amount=float(t.amount),
+                occurred_at=t.occurred_at,
+                notes=t.notes,
+                is_auto_puc=False,
+            )
+            for t in manual_txs
+        ]
+
+        for r in reversed(puc_records[-50:]):
+            if float(r.test_fee) <= 0:
+                continue
+            transactions.append(
+                FinanceTransactionResponse(
+                    id=f"puc-{r.id}",
+                    centre_id=r.centre_id,
+                    centre_name=r.centre.name if r.centre else "",
+                    tx_type="Income",
+                    category="PUC Test Fee",
+                    description=f"{r.rc_number} ({r.customer_name})",
+                    payment_mode="Cash",
+                    amount=float(r.test_fee),
+                    occurred_at=r.tested_at,
+                    notes=r.notes,
+                    is_auto_puc=True,
+                )
+            )
+        transactions.sort(key=lambda item: item.occurred_at, reverse=True)
+
+        centres = [
+            OwnerCentreOption(
+                id=c.id,
+                code=c.code,
+                name=c.name,
+                district=c.district,
+                status=c.status,
+            )
+            for c in org.centres
+        ]
+
+        target_date = closing_date or utc_now().date()
+        target_centre = (
+            next((c for c in org.centres if c.id == centre_id), None)
+            if centre_id is not None
+            else (org.centres[0] if org.centres else None)
+        )
+
+        daily_closing_summary: DailyClosingSummary | None = None
+        if target_centre is not None:
+            existing = await self.repo.get_daily_closing(target_centre.id, target_date)
+            if existing is not None:
+                daily_closing_summary = DailyClosingSummary(
+                    centre_id=target_centre.id,
+                    centre_name=target_centre.name,
+                    closing_date=existing.closing_date,
+                    opening_balance=float(existing.opening_balance),
+                    cash_collections=float(existing.cash_collections),
+                    cash_expenses=float(existing.cash_expenses),
+                    expected_closing=float(existing.expected_closing),
+                    actual_closing=float(existing.actual_closing),
+                    difference=float(existing.difference),
+                    upi_collections=float(existing.upi_collections),
+                    card_collections=float(existing.card_collections),
+                    remarks=existing.remarks,
+                    is_closed=existing.is_closed,
+                    closed_at=existing.closed_at,
+                )
+            else:
+                prev = await self.repo.get_previous_closing(target_centre.id, target_date)
+                opening = float(prev.actual_closing) if prev is not None else 0.0
+                totals = await self.repo.get_day_cash_totals(org.id, target_centre.id, target_date)
+                expected = round(opening + totals["cash_collections"] - totals["cash_expenses"], 2)
+                daily_closing_summary = DailyClosingSummary(
+                    centre_id=target_centre.id,
+                    centre_name=target_centre.name,
+                    closing_date=target_date,
+                    opening_balance=opening,
+                    cash_collections=totals["cash_collections"],
+                    cash_expenses=totals["cash_expenses"],
+                    expected_closing=expected,
+                    actual_closing=None,
+                    difference=None,
+                    upi_collections=totals["upi_collections"],
+                    card_collections=totals["card_collections"],
+                    remarks=None,
+                    is_closed=False,
+                    closed_at=None,
+                )
+
+        return OwnerFinanceOverviewResponse(
+            centres=centres,
+            total_income=total_income,
+            total_expenses=total_expenses,
+            net_cash_surplus=net_cash_surplus,
+            transactions=transactions,
+            daily_closing=daily_closing_summary,
+        )
+
+    async def create_finance_transaction(
+        self,
+        current_user: User,
+        payload: FinanceTransactionCreateRequest,
+    ) -> FinanceTransactionResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        centre = await self.repo.get_owned_centre(org.id, payload.centre_id)
+        if centre is None:
+            raise NotFoundException("Centre not found in your organisation.")
+
+        tx = FinanceTransaction(
+            organisation_id=org.id,
+            centre_id=centre.id,
+            tx_type=payload.tx_type,
+            category=payload.category.strip(),
+            description=payload.description.strip(),
+            payment_mode=payload.payment_mode,
+            amount=payload.amount,
+            occurred_at=payload.occurred_at or utc_now(),
+            notes=payload.notes.strip() if payload.notes else None,
+        )
+        self.session.add(tx)
+        await self.session.commit()
+        await self.session.refresh(tx)
+
+        return FinanceTransactionResponse(
+            id=str(tx.id),
+            centre_id=centre.id,
+            centre_name=centre.name,
+            tx_type=tx.tx_type,
+            category=tx.category,
+            description=tx.description,
+            payment_mode=tx.payment_mode,
+            amount=float(tx.amount),
+            occurred_at=tx.occurred_at,
+            notes=tx.notes,
+            is_auto_puc=False,
+        )
+
+    async def delete_finance_transaction(
+        self,
+        current_user: User,
+        tx_id: uuid.UUID,
+    ) -> None:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        tx = await self.repo.get_owned_finance_transaction(org.id, tx_id)
+        if tx is None:
+            raise NotFoundException("Transaction not found.")
+        await self.session.delete(tx)
+        await self.session.commit()
+
+    async def confirm_daily_closing(
+        self,
+        current_user: User,
+        payload: DailyClosingConfirmRequest,
+    ) -> DailyClosingSummary:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        centre = await self.repo.get_owned_centre(org.id, payload.centre_id)
+        if centre is None:
+            raise NotFoundException("Centre not found in your organisation.")
+
+        totals = await self.repo.get_day_cash_totals(org.id, centre.id, payload.closing_date)
+        cash_col = Decimal(str(totals["cash_collections"]))
+        cash_exp = Decimal(str(totals["cash_expenses"]))
+        upi_col = Decimal(str(totals["upi_collections"]))
+        card_col = Decimal(str(totals["card_collections"]))
+        expected = payload.opening_balance + cash_col - cash_exp
+        difference = payload.actual_closing - expected
+        now = utc_now()
+
+        existing = await self.repo.get_daily_closing(centre.id, payload.closing_date)
+        if existing is not None:
+            existing.opening_balance = payload.opening_balance
+            existing.cash_collections = cash_col
+            existing.cash_expenses = cash_exp
+            existing.expected_closing = expected
+            existing.actual_closing = payload.actual_closing
+            existing.difference = difference
+            existing.upi_collections = upi_col
+            existing.card_collections = card_col
+            existing.remarks = payload.remarks.strip() if payload.remarks else None
+            existing.is_closed = True
+            existing.closed_at = now
+            record = existing
+        else:
+            record = DailyClosing(
+                organisation_id=org.id,
+                centre_id=centre.id,
+                closing_date=payload.closing_date,
+                opening_balance=payload.opening_balance,
+                cash_collections=cash_col,
+                cash_expenses=cash_exp,
+                expected_closing=expected,
+                actual_closing=payload.actual_closing,
+                difference=difference,
+                upi_collections=upi_col,
+                card_collections=card_col,
+                remarks=payload.remarks.strip() if payload.remarks else None,
+                is_closed=True,
+                closed_at=now,
+            )
+            self.session.add(record)
+
+        await self.session.commit()
+        await self.session.refresh(record)
+
+        return DailyClosingSummary(
+            centre_id=centre.id,
+            centre_name=centre.name,
+            closing_date=record.closing_date,
+            opening_balance=float(record.opening_balance),
+            cash_collections=float(record.cash_collections),
+            cash_expenses=float(record.cash_expenses),
+            expected_closing=float(record.expected_closing),
+            actual_closing=float(record.actual_closing),
+            difference=float(record.difference),
+            upi_collections=float(record.upi_collections),
+            card_collections=float(record.card_collections),
+            remarks=record.remarks,
+            is_closed=record.is_closed,
+            closed_at=record.closed_at,
+        )
+
+    def _map_bill(self, bill: BillRecord, centre_name: str | None = None) -> BillResponse:
+        billed = float(bill.billed_amount)
+        paid = float(bill.paid_amount)
+        balance = round(max(0.0, billed - paid), 2)
+        return BillResponse(
+            id=bill.id,
+            bill_number=bill.bill_number,
+            centre_id=bill.centre_id,
+            centre_name=centre_name or (bill.centre.name if bill.centre else ""),
+            rc_number=bill.rc_number,
+            customer_name=bill.customer_name,
+            customer_phone=bill.customer_phone,
+            payment_mode=bill.payment_mode,
+            billed_amount=billed,
+            paid_amount=paid,
+            balance_amount=balance,
+            status=bill.status,
+            billed_at=bill.billed_at,
+            notes=bill.notes,
+        )
+
+    async def list_bills(
+        self,
+        current_user: User,
+        *,
+        search: str | None = None,
+        centre_id: uuid.UUID | None = None,
+        status: str | None = None,
+        payment_mode: str | None = None,
+        date_range: str | None = None,
+        page: int = 1,
+        page_size: int = 10,
+    ) -> BillListResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        if centre_id is not None:
+            owned_centre = await self.repo.get_owned_centre(org.id, centre_id)
+            if owned_centre is None:
+                raise NotFoundException("Centre not found in your organisation.")
+
+        res = await self.repo.list_bills(
+            org.id,
+            search=search,
+            centre_id=centre_id,
+            status=status,
+            payment_mode=payment_mode,
+            date_range=date_range,
+            page=page,
+            page_size=page_size,
+        )
+        centres = [
+            OwnerCentreOption(
+                id=c.id,
+                code=c.code,
+                name=c.name,
+                district=c.district,
+                status=c.status,
+            )
+            for c in org.centres
+        ]
+        total = res["total"]
+        total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
+
+        return BillListResponse(
+            items=[self._map_bill(b) for b in res["rows"]],
+            centres=centres,
+            total_billed=res["total_billed"],
+            total_collected=res["total_collected"],
+            total_outstanding=res["total_outstanding"],
+            all_count=res["all_count"],
+            paid_count=res["paid_count"],
+            partial_count=res["partial_count"],
+            unpaid_count=res["unpaid_count"],
+            voided_count=res["voided_count"],
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
+        )
+
+    async def create_bill(
+        self,
+        current_user: User,
+        payload: BillCreateRequest,
+    ) -> BillResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        centre = await self.repo.get_owned_centre(org.id, payload.centre_id)
+        if centre is None:
+            raise NotFoundException("Centre not found in your organisation.")
+
+        paid = min(payload.paid_amount, payload.billed_amount)
+        if paid >= payload.billed_amount:
+            bill_status = "Paid"
+        elif paid > Decimal("0.00"):
+            bill_status = "Partial"
+        else:
+            bill_status = "Unpaid"
+
+        bill_number = await self.repo.get_next_bill_number()
+        bill = BillRecord(
+            organisation_id=org.id,
+            centre_id=centre.id,
+            bill_number=bill_number,
+            rc_number=payload.rc_number.strip().upper(),
+            customer_name=payload.customer_name.strip(),
+            customer_phone=payload.customer_phone.strip() if payload.customer_phone else None,
+            payment_mode=payload.payment_mode,
+            billed_amount=payload.billed_amount,
+            paid_amount=paid,
+            status=bill_status,
+            billed_at=utc_now(),
+            notes=payload.notes.strip() if payload.notes else None,
+        )
+        self.session.add(bill)
+        await self.session.commit()
+        await self.session.refresh(bill)
+        return self._map_bill(bill, centre_name=centre.name)
+
+    async def collect_bill(
+        self,
+        current_user: User,
+        bill_id: uuid.UUID,
+        payload: BillCollectRequest,
+    ) -> BillResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        bill = await self.repo.get_owned_bill(org.id, bill_id)
+        if bill is None:
+            raise NotFoundException("Bill not found.")
+        if bill.status == "Voided":
+            raise BusinessRuleException("Cannot collect payment on a voided bill.")
+
+        new_paid = min(bill.billed_amount, bill.paid_amount + payload.amount)
+        bill.paid_amount = new_paid
+        bill.payment_mode = payload.payment_mode
+        bill.status = "Paid" if new_paid >= bill.billed_amount else "Partial"
+
+        await self.session.commit()
+        await self.session.refresh(bill)
+        return self._map_bill(bill)
+
+    async def void_bill(
+        self,
+        current_user: User,
+        bill_id: uuid.UUID,
+    ) -> BillResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        bill = await self.repo.get_owned_bill(org.id, bill_id)
+        if bill is None:
+            raise NotFoundException("Bill not found.")
+
+        bill.status = "Voided"
+        await self.session.commit()
+        await self.session.refresh(bill)
+        return self._map_bill(bill)
+
+    def _map_customer(
+        self,
+        customer: CustomerProfile,
+        puc_records: list[PucRecord] | None = None,
+        centre_name: str | None = None,
+    ) -> CustomerResponse:
+        manual_rcs = [
+            rc.strip().upper() for rc in (customer.linked_rc_numbers or "").split(",") if rc.strip()
+        ]
+        puc_rcs = [p.rc_number.strip().upper() for p in (puc_records or []) if p.rc_number]
+        unique_rcs = list(dict.fromkeys([*manual_rcs, *puc_rcs]))
+        last_puc = puc_records[0].tested_at if puc_records else None
+
+        return CustomerResponse(
+            id=customer.id,
+            centre_id=customer.centre_id,
+            centre_name=centre_name or (customer.centre.name if customer.centre else None),
+            name=customer.name,
+            phone=customer.phone,
+            location=customer.location,
+            customer_type=customer.customer_type,
+            reminder_consent=customer.reminder_consent,
+            linked_vehicles_count=len(unique_rcs),
+            primary_rc=unique_rcs[0] if unique_rcs else None,
+            linked_rc_numbers=", ".join(unique_rcs) if unique_rcs else None,
+            last_puc_test_at=last_puc,
+            notes=customer.notes,
+        )
+
+    async def list_customers(
+        self,
+        current_user: User,
+        *,
+        search: str | None = None,
+        customer_type: str | None = None,
+        centre_id: uuid.UUID | None = None,
+        consent: str | None = None,
+        page: int = 1,
+        page_size: int = 10,
+    ) -> CustomerListResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        if centre_id is not None:
+            owned_centre = await self.repo.get_owned_centre(org.id, centre_id)
+            if owned_centre is None:
+                raise NotFoundException("Centre not found in your organisation.")
+
+        res = await self.repo.list_customers(
+            org.id,
+            search=search,
+            customer_type=customer_type,
+            centre_id=centre_id,
+            consent=consent,
+            page=page,
+            page_size=page_size,
+        )
+        centres = [
+            OwnerCentreOption(
+                id=c.id,
+                code=c.code,
+                name=c.name,
+                district=c.district,
+                status=c.status,
+            )
+            for c in org.centres
+        ]
+        total = res["total"]
+        total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
+
+        return CustomerListResponse(
+            items=[self._map_customer(c, res["puc_by_phone"].get(c.phone)) for c in res["rows"]],
+            centres=centres,
+            all_count=res["all_count"],
+            individual_count=res["individual_count"],
+            business_count=res["business_count"],
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
+        )
+
+    async def create_customer(
+        self,
+        current_user: User,
+        payload: CustomerCreateRequest,
+    ) -> CustomerResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        centre_name: str | None = None
+        if payload.centre_id is not None:
+            centre = await self.repo.get_owned_centre(org.id, payload.centre_id)
+            if centre is None:
+                raise NotFoundException("Centre not found in your organisation.")
+            centre_name = centre.name
+
+        customer = CustomerProfile(
+            organisation_id=org.id,
+            centre_id=payload.centre_id,
+            name=payload.name.strip(),
+            phone=payload.phone.strip(),
+            location=payload.location.strip() if payload.location else None,
+            customer_type=payload.customer_type,
+            reminder_consent=payload.reminder_consent,
+            linked_rc_numbers=(
+                payload.linked_rc_numbers.strip().upper() if payload.linked_rc_numbers else None
+            ),
+            notes=payload.notes.strip() if payload.notes else None,
+        )
+        self.session.add(customer)
+        await self.session.commit()
+        await self.session.refresh(customer)
+        return self._map_customer(customer, centre_name=centre_name)
+
+    async def update_customer(
+        self,
+        current_user: User,
+        customer_id: uuid.UUID,
+        payload: CustomerUpdateRequest,
+    ) -> CustomerResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        customer = await self.repo.get_owned_customer(org.id, customer_id)
+        if customer is None:
+            raise NotFoundException("Customer not found.")
+
+        centre_name: str | None = None
+        if payload.centre_id is not None:
+            centre = await self.repo.get_owned_centre(org.id, payload.centre_id)
+            if centre is None:
+                raise NotFoundException("Centre not found in your organisation.")
+            centre_name = centre.name
+
+        customer.centre_id = payload.centre_id
+        customer.name = payload.name.strip()
+        customer.phone = payload.phone.strip()
+        customer.location = payload.location.strip() if payload.location else None
+        customer.customer_type = payload.customer_type
+        customer.reminder_consent = payload.reminder_consent
+        customer.linked_rc_numbers = (
+            payload.linked_rc_numbers.strip().upper() if payload.linked_rc_numbers else None
+        )
+        customer.notes = payload.notes.strip() if payload.notes else None
+
+        await self.session.commit()
+        await self.session.refresh(customer)
+        return self._map_customer(customer, centre_name=centre_name)
+
+    async def list_renewals(
+        self,
+        current_user: User,
+        *,
+        bucket: str = "due_today",
+        search: str | None = None,
+        centre_id: uuid.UUID | None = None,
+        vehicle_type: str | None = None,
+        followup_status: str | None = None,
+        page: int = 1,
+        page_size: int = 10,
+    ) -> RenewalListResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        if centre_id is not None:
+            owned_centre = await self.repo.get_owned_centre(org.id, centre_id)
+            if owned_centre is None:
+                raise NotFoundException("Centre not found in your organisation.")
+
+        res = await self.repo.list_renewals(
+            org.id,
+            bucket=bucket,
+            search=search,
+            centre_id=centre_id,
+            vehicle_type=vehicle_type,
+            followup_status=followup_status,
+            page=page,
+            page_size=page_size,
+        )
+        centres = [
+            OwnerCentreOption(
+                id=c.id,
+                code=c.code,
+                name=c.name,
+                district=c.district,
+                status=c.status,
+            )
+            for c in org.centres
+        ]
+        total = res["total"]
+        total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
+
+        return RenewalListResponse(
+            items=[
+                RenewalItemResponse(
+                    id=r.id,
+                    centre_id=r.centre_id,
+                    centre_name=r.centre.name if r.centre else "",
+                    rc_number=r.rc_number,
+                    customer_name=r.customer_name,
+                    customer_phone=r.customer_phone,
+                    vehicle_type=r.vehicle_type,
+                    expiry_date=r.valid_until,
+                    followup_status=r.followup_status,
+                )
+                for r in res["rows"]
+            ],
+            centres=centres,
+            due_today_count=res["due_today_count"],
+            next_7_days_count=res["next_7_days_count"],
+            next_30_days_count=res["next_30_days_count"],
+            expired_count=res["expired_count"],
+            renewed_count=res["renewed_count"],
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
+        )
+
+    async def update_renewal_followup(
+        self,
+        current_user: User,
+        record_id: uuid.UUID,
+        payload: RenewalFollowupUpdateRequest,
+    ) -> RenewalItemResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        record = await self.repo.get_owned_record(org.id, record_id)
+        if record is None:
+            raise NotFoundException("PUC record not found.")
+
+        record.followup_status = payload.followup_status
+        await self.session.commit()
+        await self.session.refresh(record)
+        return RenewalItemResponse(
+            id=record.id,
+            centre_id=record.centre_id,
+            centre_name=record.centre.name if record.centre else "",
+            rc_number=record.rc_number,
+            customer_name=record.customer_name,
+            customer_phone=record.customer_phone,
+            vehicle_type=record.vehicle_type,
+            expiry_date=record.valid_until,
+            followup_status=record.followup_status,
+        )
+
+    async def get_settings_bundle(self, current_user: User) -> OwnerSettingsBundleResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        saved = await self.repo.list_owner_settings(org.id)
+        sub = await self.repo.get_latest_subscription(org.id)
+        assignments = await self.repo.get_org_staff_assignments(org.id)
+        unique_staff = {a.user_id for a in assignments}
+
+        sub_info: OwnerSubscriptionInfo | None = None
+        if sub is not None and sub.plan is not None:
+            sub_info = OwnerSubscriptionInfo(
+                plan_name=sub.plan.name,
+                status=sub.status,
+                billing_cycle=sub.billing_cycle,
+                expires_at=sub.expires_at,
+                centres_used=len(org.centres),
+                centres_limit=sub.plan.centres_limit,
+                staff_used=len(unique_staff) + 1,
+                staff_limit=sub.plan.staff_limit,
+            )
+
+        centres = [
+            OwnerCentreOption(
+                id=c.id,
+                code=c.code,
+                name=c.name,
+                district=c.district,
+                status=c.status,
+            )
+            for c in org.centres
+        ]
+
+        return OwnerSettingsBundleResponse(
+            organisation_name=org.name,
+            centres=centres,
+            sections=[
+                OwnerSettingSectionResponse(section_key=s.section_key, data=s.data) for s in saved
+            ],
+            subscription=sub_info,
+        )
+
+    async def save_setting(
+        self,
+        current_user: User,
+        section_key: str,
+        payload: OwnerSettingSaveRequest,
+    ) -> OwnerSettingSectionResponse:
+        org = await self.repo.get_owned_organisation(current_user.id)
+        if org is None:
+            raise ForbiddenException(
+                message="No organisation is assigned to this account.",
+                error_code="NO_OWNED_ORGANISATION",
+            )
+        record = await self.repo.upsert_owner_setting(org.id, section_key, payload.data)
+        await self.session.commit()
+        await self.session.refresh(record)
+        return OwnerSettingSectionResponse(section_key=record.section_key, data=record.data)
+
+    async def update_owner_profile(
+        self,
+        current_user: User,
+        payload: OwnerProfileUpdateRequest,
+    ) -> dict[str, str | None]:
+        clean_phone = payload.phone.strip()
+        if clean_phone != current_user.phone:
+            conflict = await self.repo.get_user_by_phone(clean_phone)
+            if conflict is not None:
+                raise DuplicateRecordException(
+                    message="Phone number is already registered to another user.",
+                    error_code="PHONE_ALREADY_EXISTS",
+                )
+        current_user.name = payload.name.strip()
+        current_user.phone = clean_phone
+        current_user.email = payload.email.strip() if payload.email else None
+        await self.session.commit()
+        return {
+            "name": current_user.name,
+            "phone": current_user.phone,
+            "email": current_user.email,
+        }

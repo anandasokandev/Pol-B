@@ -1,0 +1,502 @@
+"""Pydantic schemas for Organisation Owner overview and PUC record entry."""
+
+import uuid
+from datetime import date, datetime
+from decimal import Decimal
+
+from pydantic import BaseModel, Field
+
+
+class OwnerCentreOption(BaseModel):
+    """Centre option belonging to the owner's organisation."""
+
+    id: uuid.UUID
+    code: str
+    name: str
+    district: str
+    status: str
+
+
+class OwnerActivityPoint(BaseModel):
+    """Monthly test activity and revenue point."""
+
+    month: str
+    tests: int
+    revenue: float
+
+
+class PucRecordResponse(BaseModel):
+    """Public representation of a PUC test record."""
+
+    id: uuid.UUID
+    centre_id: uuid.UUID
+    centre_name: str
+    customer_name: str
+    customer_phone: str
+    rc_number: str
+    vehicle_type: str
+    bs_norm: str
+    fuel_type: str | None = None
+    certificate_number: str | None = None
+    test_fee: float
+    status: str
+    tested_at: datetime
+    valid_until: datetime | None = None
+    notes: str | None = None
+
+
+class PucRecordCreateRequest(BaseModel):
+    """Create a new PUC test record (supports both core and extended fields)."""
+
+    customer_name: str = Field(min_length=1, max_length=150)
+    customer_phone: str = Field(min_length=10, max_length=20)
+    rc_number: str = Field(min_length=4, max_length=30)
+    bs_norm: str = Field(default="BS VI", min_length=1, max_length=20)
+    vehicle_type: str = Field(default="Car / LMV", min_length=1, max_length=50)
+    centre_id: uuid.UUID
+    fuel_type: str | None = Field(default=None, max_length=30)
+    certificate_number: str | None = Field(default=None, max_length=60)
+    test_fee: Decimal = Field(default=Decimal("0.00"), ge=0)
+    status: str = Field(default="Passed")
+    valid_until: datetime | None = None
+    notes: str | None = Field(default=None, max_length=255)
+
+
+class OwnerOverviewResponse(BaseModel):
+    """Organisation Owner Centre Overview KPIs, activity series, and recent records."""
+
+    organisation_id: uuid.UUID
+    organisation_name: str
+    centres: list[OwnerCentreOption]
+    tests_count: int
+    pass_rate_pct: float
+    collections_total: float
+    renewals_due_count: int
+    surplus_total: float
+    activity_series: list[OwnerActivityPoint]
+    recent_records: list[PucRecordResponse]
+
+
+class PucRecordListResponse(BaseModel):
+    """Paginated list of PUC test records for the owner's organisation."""
+
+    items: list[PucRecordResponse]
+    centres: list[OwnerCentreOption]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class OwnerCentreDetailResponse(BaseModel):
+    """Detailed centre item for Organisation Owner centre management."""
+
+    id: uuid.UUID
+    code: str
+    name: str
+    district: str
+    address: str
+    phone: str
+    status: str
+    staff_count: int
+    puc_records_count: int
+    created_at: datetime
+
+
+class OwnerCentreListResponse(BaseModel):
+    """Filtered centres list and status tab counts for the owner."""
+
+    items: list[OwnerCentreDetailResponse]
+    total_count: int
+    active_count: int
+    inactive_count: int
+
+
+class OwnerCentreCreateRequest(BaseModel):
+    """Create a new pollution testing centre under the owner's organisation."""
+
+    name: str = Field(min_length=2, max_length=150)
+    code: str | None = Field(default=None, max_length=30)
+    district: str = Field(min_length=2, max_length=100)
+    address: str = Field(min_length=2, max_length=255)
+    phone: str = Field(min_length=10, max_length=20)
+
+
+class OwnerCentreUpdateRequest(BaseModel):
+    """Update an existing centre belonging to the owner's organisation."""
+
+    name: str = Field(min_length=2, max_length=150)
+    district: str = Field(min_length=2, max_length=100)
+    address: str = Field(min_length=2, max_length=255)
+    phone: str = Field(min_length=10, max_length=20)
+
+
+class OwnerCentreStatusRequest(BaseModel):
+    """Activate or deactivate an owner's centre."""
+
+    status: str = Field(pattern="^(Active|Inactive)$")
+
+
+class OwnerStaffCentreBadge(BaseModel):
+    """Centre badge assigned to a staff member."""
+
+    id: uuid.UUID
+    name: str
+
+
+class OwnerStaffMemberResponse(BaseModel):
+    """Staff member entry in the owner's staff management table."""
+
+    id: uuid.UUID
+    name: str
+    phone: str
+    role: str
+    assigned_centres: list[OwnerStaffCentreBadge]
+    all_centres: bool = False
+    status: str
+    last_active_at: datetime | None = None
+
+
+class OwnerStaffListResponse(BaseModel):
+    """Filtered staff list and status tab counts for the owner."""
+
+    items: list[OwnerStaffMemberResponse]
+    centres: list[OwnerCentreOption]
+    total_count: int
+    active_count: int
+    invited_count: int
+    inactive_count: int
+
+
+class OwnerStaffCreateRequest(BaseModel):
+    """Create or invite a staff member and assign them to centres."""
+
+    name: str = Field(min_length=2, max_length=150)
+    phone: str = Field(min_length=10, max_length=20)
+    role: str = Field(pattern="^(Manager|Operator)$")
+    centre_ids: list[uuid.UUID] = Field(min_length=1)
+    password: str | None = Field(default=None, min_length=8, max_length=128)
+    invite: bool = False
+
+
+class OwnerStaffUpdateRequest(BaseModel):
+    """Update staff member details, role, and assigned centres."""
+
+    name: str = Field(min_length=2, max_length=150)
+    phone: str = Field(min_length=10, max_length=20)
+    role: str = Field(pattern="^(Manager|Operator)$")
+    centre_ids: list[uuid.UUID] = Field(min_length=1)
+
+
+class OwnerStaffStatusRequest(BaseModel):
+    """Activate or deactivate a staff account."""
+
+    status: str = Field(pattern="^(Active|Inactive)$")
+
+
+class OwnerIncomeExpensePoint(BaseModel):
+    """Income and expense bar point for Reports chart."""
+
+    label: str
+    income: float
+    expenses: float
+
+
+class OwnerVehicleCategorySlice(BaseModel):
+    """Vehicle category donut slice."""
+
+    category: str
+    count: int
+    percentage: float
+
+
+class OwnerCentrePerformanceRow(BaseModel):
+    """Per-centre performance metrics row."""
+
+    centre_id: uuid.UUID
+    centre_name: str
+    tests: int
+    pass_rate_pct: float
+    collections: float
+    expenses: float
+    cash_surplus: float
+    renewal_rate_pct: float
+
+
+class OwnerReportsResponse(BaseModel):
+    """Aggregated Organisation Owner Reports response."""
+
+    centres: list[OwnerCentreOption]
+    puc_tests: int
+    pass_rate_pct: float
+    collections_total: float
+    expenses_total: float
+    net_cash_surplus: float
+    renewal_conversion_pct: float
+    income_expense_series: list[OwnerIncomeExpensePoint]
+    vehicle_categories: list[OwnerVehicleCategorySlice]
+    centre_performance: list[OwnerCentrePerformanceRow]
+
+
+class FinanceTransactionResponse(BaseModel):
+    """Unified income or expense transaction item."""
+
+    id: str
+    centre_id: uuid.UUID
+    centre_name: str
+    tx_type: str
+    category: str
+    description: str
+    payment_mode: str
+    amount: float
+    occurred_at: datetime
+    notes: str | None = None
+    is_auto_puc: bool = False
+
+
+class DailyClosingSummary(BaseModel):
+    """Daily cash closing summary for a centre and date."""
+
+    centre_id: uuid.UUID
+    centre_name: str
+    closing_date: date
+    opening_balance: float
+    cash_collections: float
+    cash_expenses: float
+    expected_closing: float
+    actual_closing: float | None = None
+    difference: float | None = None
+    upi_collections: float
+    card_collections: float
+    remarks: str | None = None
+    is_closed: bool = False
+    closed_at: datetime | None = None
+
+
+class OwnerFinanceOverviewResponse(BaseModel):
+    """Income, expenses, transactions, and daily closing state for an owner."""
+
+    centres: list[OwnerCentreOption]
+    total_income: float
+    total_expenses: float
+    net_cash_surplus: float
+    transactions: list[FinanceTransactionResponse]
+    daily_closing: DailyClosingSummary | None = None
+
+
+class FinanceTransactionCreateRequest(BaseModel):
+    """Create a manual income or expense transaction."""
+
+    centre_id: uuid.UUID
+    tx_type: str = Field(default="Expense", pattern="^(Income|Expense)$")
+    category: str = Field(min_length=1, max_length=60)
+    description: str = Field(min_length=1, max_length=200)
+    payment_mode: str = Field(default="Cash", pattern="^(Cash|UPI|Card)$")
+    amount: Decimal = Field(gt=0)
+    occurred_at: datetime | None = None
+    notes: str | None = Field(default=None, max_length=255)
+
+
+class DailyClosingConfirmRequest(BaseModel):
+    """Confirm and save daily cash closing for a centre and date."""
+
+    centre_id: uuid.UUID
+    closing_date: date
+    opening_balance: Decimal = Field(default=Decimal("0.00"), ge=0)
+    actual_closing: Decimal = Field(ge=0)
+    remarks: str | None = Field(default=None, max_length=255)
+
+
+class BillResponse(BaseModel):
+    """Customer bill item."""
+
+    id: uuid.UUID
+    bill_number: str
+    centre_id: uuid.UUID
+    centre_name: str
+    rc_number: str
+    customer_name: str
+    customer_phone: str | None = None
+    payment_mode: str
+    billed_amount: float
+    paid_amount: float
+    balance_amount: float
+    status: str
+    billed_at: datetime
+    notes: str | None = None
+
+
+class BillListResponse(BaseModel):
+    """Paginated bills list with KPI totals and status tab counts."""
+
+    items: list[BillResponse]
+    centres: list[OwnerCentreOption]
+    total_billed: float
+    total_collected: float
+    total_outstanding: float
+    all_count: int
+    paid_count: int
+    partial_count: int
+    unpaid_count: int
+    voided_count: int
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class BillCreateRequest(BaseModel):
+    """Create a new customer bill."""
+
+    centre_id: uuid.UUID
+    rc_number: str = Field(min_length=4, max_length=30)
+    customer_name: str = Field(min_length=1, max_length=150)
+    customer_phone: str | None = Field(default=None, max_length=20)
+    payment_mode: str = Field(default="Cash", pattern="^(Cash|UPI|Card)$")
+    billed_amount: Decimal = Field(gt=0)
+    paid_amount: Decimal = Field(default=Decimal("0.00"), ge=0)
+    notes: str | None = Field(default=None, max_length=255)
+
+
+class BillCollectRequest(BaseModel):
+    """Collect payment towards an existing bill."""
+
+    amount: Decimal = Field(gt=0)
+    payment_mode: str = Field(default="Cash", pattern="^(Cash|UPI|Card)$")
+
+
+class CustomerResponse(BaseModel):
+    """Customer profile with linked vehicles and last PUC test info."""
+
+    id: uuid.UUID
+    centre_id: uuid.UUID | None = None
+    centre_name: str | None = None
+    name: str
+    phone: str
+    location: str | None = None
+    customer_type: str
+    reminder_consent: str
+    linked_vehicles_count: int
+    primary_rc: str | None = None
+    linked_rc_numbers: str | None = None
+    last_puc_test_at: datetime | None = None
+    notes: str | None = None
+
+
+class CustomerListResponse(BaseModel):
+    """Paginated customer directory with type tab counts."""
+
+    items: list[CustomerResponse]
+    centres: list[OwnerCentreOption]
+    all_count: int
+    individual_count: int
+    business_count: int
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class CustomerCreateRequest(BaseModel):
+    """Create a new customer profile."""
+
+    centre_id: uuid.UUID | None = None
+    name: str = Field(min_length=1, max_length=150)
+    phone: str = Field(min_length=10, max_length=20)
+    location: str | None = Field(default=None, max_length=150)
+    customer_type: str = Field(default="Individual", pattern="^(Individual|Business)$")
+    reminder_consent: str = Field(default="Not set", pattern="^(Opted in|Not set|Opted out)$")
+    linked_rc_numbers: str | None = Field(default=None, max_length=255)
+    notes: str | None = Field(default=None, max_length=255)
+
+
+class CustomerUpdateRequest(BaseModel):
+    """Update customer profile, vehicles, or reminder consent."""
+
+    centre_id: uuid.UUID | None = None
+    name: str = Field(min_length=1, max_length=150)
+    phone: str = Field(min_length=10, max_length=20)
+    location: str | None = Field(default=None, max_length=150)
+    customer_type: str = Field(default="Individual", pattern="^(Individual|Business)$")
+    reminder_consent: str = Field(default="Not set", pattern="^(Opted in|Not set|Opted out)$")
+    linked_rc_numbers: str | None = Field(default=None, max_length=255)
+    notes: str | None = Field(default=None, max_length=255)
+
+
+class RenewalItemResponse(BaseModel):
+    """PUC renewal and follow-up record."""
+
+    id: uuid.UUID
+    centre_id: uuid.UUID
+    centre_name: str
+    rc_number: str
+    customer_name: str
+    customer_phone: str
+    vehicle_type: str
+    expiry_date: datetime | None = None
+    followup_status: str
+
+
+class RenewalListResponse(BaseModel):
+    """Paginated PUC renewals with bucket counts."""
+
+    items: list[RenewalItemResponse]
+    centres: list[OwnerCentreOption]
+    due_today_count: int
+    next_7_days_count: int
+    next_30_days_count: int
+    expired_count: int
+    renewed_count: int
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class RenewalFollowupUpdateRequest(BaseModel):
+    """Update follow-up status for a PUC renewal record."""
+
+    followup_status: str = Field(pattern="^(Pending|Contacted|No response|Renewed)$")
+
+
+class OwnerSettingSectionResponse(BaseModel):
+    """Saved settings section payload."""
+
+    section_key: str
+    data: dict
+
+
+class OwnerSubscriptionInfo(BaseModel):
+    """Subscription and usage summary for the owner's Settings -> Subscription tab."""
+
+    plan_name: str
+    status: str
+    billing_cycle: str
+    expires_at: datetime | None = None
+    centres_used: int
+    centres_limit: int
+    staff_used: int
+    staff_limit: int
+
+
+class OwnerSettingsBundleResponse(BaseModel):
+    """Complete settings bundle including saved sections, centres, and subscription info."""
+
+    organisation_name: str
+    centres: list[OwnerCentreOption]
+    sections: list[OwnerSettingSectionResponse]
+    subscription: OwnerSubscriptionInfo | None = None
+
+
+class OwnerSettingSaveRequest(BaseModel):
+    """Upsert JSON configuration for a settings section."""
+
+    data: dict
+
+
+class OwnerProfileUpdateRequest(BaseModel):
+    """Update the logged-in owner's profile."""
+
+    name: str = Field(min_length=2, max_length=150)
+    phone: str = Field(min_length=10, max_length=20)
+    email: str | None = Field(default=None, max_length=255)

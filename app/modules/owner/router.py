@@ -1,0 +1,500 @@
+"""API endpoints for Organisation Owner overview and PUC record management."""
+
+import uuid
+from datetime import date
+
+from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.dependencies import get_current_active_user
+from app.common.responses import SuccessResponse
+from app.db.session import get_db_session
+from app.modules.owner.schemas import (
+    BillCollectRequest,
+    BillCreateRequest,
+    BillListResponse,
+    BillResponse,
+    CustomerCreateRequest,
+    CustomerListResponse,
+    CustomerResponse,
+    CustomerUpdateRequest,
+    DailyClosingConfirmRequest,
+    DailyClosingSummary,
+    FinanceTransactionCreateRequest,
+    FinanceTransactionResponse,
+    OwnerCentreCreateRequest,
+    OwnerCentreDetailResponse,
+    OwnerCentreListResponse,
+    OwnerCentreStatusRequest,
+    OwnerCentreUpdateRequest,
+    OwnerFinanceOverviewResponse,
+    OwnerOverviewResponse,
+    OwnerProfileUpdateRequest,
+    OwnerReportsResponse,
+    OwnerSettingSaveRequest,
+    OwnerSettingsBundleResponse,
+    OwnerSettingSectionResponse,
+    OwnerStaffCreateRequest,
+    OwnerStaffListResponse,
+    OwnerStaffMemberResponse,
+    OwnerStaffStatusRequest,
+    OwnerStaffUpdateRequest,
+    PucRecordCreateRequest,
+    PucRecordListResponse,
+    PucRecordResponse,
+    RenewalFollowupUpdateRequest,
+    RenewalItemResponse,
+    RenewalListResponse,
+)
+from app.modules.owner.service import OwnerService
+from app.modules.users.models import User
+
+router = APIRouter(prefix="/owner", tags=["Organisation Owner"])
+
+
+@router.get("/overview", response_model=SuccessResponse[OwnerOverviewResponse])
+async def get_owner_overview(
+    centre_id: uuid.UUID | None = Query(default=None),
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerOverviewResponse]:
+    """Retrieve live KPIs, centres, and recent PUC records for the owner's organisation."""
+    data = await OwnerService(session).get_overview(current_user, centre_id=centre_id)
+    return SuccessResponse(message="Owner overview retrieved.", data=data)
+
+
+@router.post(
+    "/puc-records",
+    response_model=SuccessResponse[PucRecordResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_puc_record(
+    payload: PucRecordCreateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[PucRecordResponse]:
+    """Save a new PUC test record for one of the owner's centres."""
+    record = await OwnerService(session).create_puc_record(current_user, payload)
+    return SuccessResponse(message="PUC record saved successfully.", data=record)
+
+
+@router.get("/puc-records", response_model=SuccessResponse[PucRecordListResponse])
+async def list_puc_records(
+    search: str | None = Query(default=None),
+    centre_id: uuid.UUID | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    date_range: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[PucRecordListResponse]:
+    """List paginated, searchable, and filterable PUC test records for the owner."""
+    data = await OwnerService(session).list_puc_records(
+        current_user,
+        search=search,
+        centre_id=centre_id,
+        status=status_filter,
+        date_range=date_range,
+        page=page,
+        page_size=page_size,
+    )
+    return SuccessResponse(message="PUC records retrieved.", data=data)
+
+
+@router.delete(
+    "/puc-records/{record_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_puc_record(
+    record_id: uuid.UUID,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> None:
+    """Delete a PUC test record owned by the current organisation."""
+    await OwnerService(session).delete_puc_record(current_user, record_id)
+
+
+@router.get("/centres", response_model=SuccessResponse[OwnerCentreListResponse])
+async def list_owner_centres(
+    search: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerCentreListResponse]:
+    """List centres belonging to the logged-in owner's organisation."""
+    data = await OwnerService(session).list_centres(
+        current_user,
+        search=search,
+        status=status_filter,
+    )
+    return SuccessResponse(message="Centres retrieved.", data=data)
+
+
+@router.post(
+    "/centres",
+    response_model=SuccessResponse[OwnerCentreDetailResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_owner_centre(
+    payload: OwnerCentreCreateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerCentreDetailResponse]:
+    """Create a new centre under the owner's organisation."""
+    centre = await OwnerService(session).create_centre(current_user, payload)
+    return SuccessResponse(message="Centre created successfully.", data=centre)
+
+
+@router.patch("/centres/{centre_id}", response_model=SuccessResponse[OwnerCentreDetailResponse])
+async def update_owner_centre(
+    centre_id: uuid.UUID,
+    payload: OwnerCentreUpdateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerCentreDetailResponse]:
+    """Update centre details for the owner's organisation."""
+    centre = await OwnerService(session).update_centre(current_user, centre_id, payload)
+    return SuccessResponse(message="Centre updated successfully.", data=centre)
+
+
+@router.patch(
+    "/centres/{centre_id}/status",
+    response_model=SuccessResponse[OwnerCentreDetailResponse],
+)
+async def update_owner_centre_status(
+    centre_id: uuid.UUID,
+    payload: OwnerCentreStatusRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerCentreDetailResponse]:
+    """Activate or deactivate a centre belonging to the owner's organisation."""
+    centre = await OwnerService(session).update_centre_status(current_user, centre_id, payload)
+    return SuccessResponse(message="Centre status updated.", data=centre)
+
+
+@router.get("/staff", response_model=SuccessResponse[OwnerStaffListResponse])
+async def list_owner_staff(
+    search: str | None = Query(default=None),
+    role: str | None = Query(default=None),
+    centre_id: uuid.UUID | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerStaffListResponse]:
+    """List staff members and centre assignments for the owner's organisation."""
+    data = await OwnerService(session).list_staff(
+        current_user,
+        search=search,
+        role=role,
+        centre_id=centre_id,
+        status=status_filter,
+    )
+    return SuccessResponse(message="Staff retrieved.", data=data)
+
+
+@router.post(
+    "/staff",
+    response_model=SuccessResponse[OwnerStaffMemberResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_owner_staff(
+    payload: OwnerStaffCreateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerStaffMemberResponse]:
+    """Create or invite a staff member and assign them to centres."""
+    member = await OwnerService(session).create_staff(current_user, payload)
+    return SuccessResponse(message="Staff member saved.", data=member)
+
+
+@router.patch("/staff/{staff_user_id}", response_model=SuccessResponse[OwnerStaffMemberResponse])
+async def update_owner_staff(
+    staff_user_id: uuid.UUID,
+    payload: OwnerStaffUpdateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerStaffMemberResponse]:
+    """Update a staff member's details, role, and assigned centres."""
+    member = await OwnerService(session).update_staff(current_user, staff_user_id, payload)
+    return SuccessResponse(message="Staff member updated.", data=member)
+
+
+@router.patch(
+    "/staff/{staff_user_id}/status",
+    response_model=SuccessResponse[OwnerStaffMemberResponse],
+)
+async def update_owner_staff_status(
+    staff_user_id: uuid.UUID,
+    payload: OwnerStaffStatusRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerStaffMemberResponse]:
+    """Activate or deactivate a staff member account."""
+    member = await OwnerService(session).update_staff_status(current_user, staff_user_id, payload)
+    return SuccessResponse(message="Staff status updated.", data=member)
+
+
+@router.get("/reports", response_model=SuccessResponse[OwnerReportsResponse])
+async def get_owner_reports(
+    centre_id: uuid.UUID | None = Query(default=None),
+    date_range: str | None = Query(default=None),
+    group_by: str = Query(default="Monthly"),
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerReportsResponse]:
+    """Retrieve aggregated PUC test, revenue, vehicle category, and centre-wise reports."""
+    data = await OwnerService(session).get_reports(
+        current_user,
+        centre_id=centre_id,
+        date_range=date_range,
+        group_by=group_by,
+    )
+    return SuccessResponse(message="Reports retrieved.", data=data)
+
+
+@router.get("/finance", response_model=SuccessResponse[OwnerFinanceOverviewResponse])
+async def get_owner_finance(
+    centre_id: uuid.UUID | None = Query(default=None),
+    closing_date: date | None = Query(default=None),
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerFinanceOverviewResponse]:
+    """Retrieve income, expenses, transactions, and daily closing summary."""
+    data = await OwnerService(session).get_finance_overview(
+        current_user,
+        centre_id=centre_id,
+        closing_date=closing_date,
+    )
+    return SuccessResponse(message="Finance overview retrieved.", data=data)
+
+
+@router.post(
+    "/finance/transactions",
+    response_model=SuccessResponse[FinanceTransactionResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_finance_transaction(
+    payload: FinanceTransactionCreateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[FinanceTransactionResponse]:
+    """Record a manual income or expense transaction."""
+    tx = await OwnerService(session).create_finance_transaction(current_user, payload)
+    return SuccessResponse(message="Transaction saved.", data=tx)
+
+
+@router.delete(
+    "/finance/transactions/{tx_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_finance_transaction(
+    tx_id: uuid.UUID,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> None:
+    """Delete a manual income or expense transaction."""
+    await OwnerService(session).delete_finance_transaction(current_user, tx_id)
+
+
+@router.post("/finance/daily-closing", response_model=SuccessResponse[DailyClosingSummary])
+async def confirm_daily_closing(
+    payload: DailyClosingConfirmRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[DailyClosingSummary]:
+    """Confirm and persist daily cash closing for a centre and date."""
+    summary = await OwnerService(session).confirm_daily_closing(current_user, payload)
+    return SuccessResponse(message="Daily closing confirmed.", data=summary)
+
+
+@router.get("/bills", response_model=SuccessResponse[BillListResponse])
+async def list_owner_bills(
+    search: str | None = Query(default=None),
+    centre_id: uuid.UUID | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    payment_mode: str | None = Query(default=None),
+    date_range: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[BillListResponse]:
+    """List paginated, filtered bills and billing KPIs."""
+    data = await OwnerService(session).list_bills(
+        current_user,
+        search=search,
+        centre_id=centre_id,
+        status=status_filter,
+        payment_mode=payment_mode,
+        date_range=date_range,
+        page=page,
+        page_size=page_size,
+    )
+    return SuccessResponse(message="Bills retrieved.", data=data)
+
+
+@router.post(
+    "/bills",
+    response_model=SuccessResponse[BillResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_owner_bill(
+    payload: BillCreateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[BillResponse]:
+    """Create a new customer bill."""
+    bill = await OwnerService(session).create_bill(current_user, payload)
+    return SuccessResponse(message="Bill created successfully.", data=bill)
+
+
+@router.post("/bills/{bill_id}/collect", response_model=SuccessResponse[BillResponse])
+async def collect_owner_bill(
+    bill_id: uuid.UUID,
+    payload: BillCollectRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[BillResponse]:
+    """Record a payment collection for an existing bill."""
+    bill = await OwnerService(session).collect_bill(current_user, bill_id, payload)
+    return SuccessResponse(message="Payment collected.", data=bill)
+
+
+@router.patch("/bills/{bill_id}/void", response_model=SuccessResponse[BillResponse])
+async def void_owner_bill(
+    bill_id: uuid.UUID,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[BillResponse]:
+    """Void an existing bill."""
+    bill = await OwnerService(session).void_bill(current_user, bill_id)
+    return SuccessResponse(message="Bill voided.", data=bill)
+
+
+@router.get("/customers", response_model=SuccessResponse[CustomerListResponse])
+async def list_owner_customers(
+    search: str | None = Query(default=None),
+    customer_type: str | None = Query(default=None),
+    centre_id: uuid.UUID | None = Query(default=None),
+    consent: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[CustomerListResponse]:
+    """List paginated, filtered customer profiles for the owner's organisation."""
+    data = await OwnerService(session).list_customers(
+        current_user,
+        search=search,
+        customer_type=customer_type,
+        centre_id=centre_id,
+        consent=consent,
+        page=page,
+        page_size=page_size,
+    )
+    return SuccessResponse(message="Customers retrieved.", data=data)
+
+
+@router.post(
+    "/customers",
+    response_model=SuccessResponse[CustomerResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_owner_customer(
+    payload: CustomerCreateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[CustomerResponse]:
+    """Create a new customer profile."""
+    customer = await OwnerService(session).create_customer(current_user, payload)
+    return SuccessResponse(message="Customer created successfully.", data=customer)
+
+
+@router.patch("/customers/{customer_id}", response_model=SuccessResponse[CustomerResponse])
+async def update_owner_customer(
+    customer_id: uuid.UUID,
+    payload: CustomerUpdateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[CustomerResponse]:
+    """Update a customer profile, linked vehicles, or reminder consent."""
+    customer = await OwnerService(session).update_customer(current_user, customer_id, payload)
+    return SuccessResponse(message="Customer updated successfully.", data=customer)
+
+
+@router.get("/renewals", response_model=SuccessResponse[RenewalListResponse])
+async def list_owner_renewals(
+    bucket: str = Query(default="due_today"),
+    search: str | None = Query(default=None),
+    centre_id: uuid.UUID | None = Query(default=None),
+    vehicle_type: str | None = Query(default=None),
+    followup_status: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[RenewalListResponse]:
+    """List PUC renewals grouped by expiry bucket with follow-up status."""
+    data = await OwnerService(session).list_renewals(
+        current_user,
+        bucket=bucket,
+        search=search,
+        centre_id=centre_id,
+        vehicle_type=vehicle_type,
+        followup_status=followup_status,
+        page=page,
+        page_size=page_size,
+    )
+    return SuccessResponse(message="Renewals retrieved.", data=data)
+
+
+@router.patch(
+    "/renewals/{record_id}/followup",
+    response_model=SuccessResponse[RenewalItemResponse],
+)
+async def update_renewal_followup(
+    record_id: uuid.UUID,
+    payload: RenewalFollowupUpdateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[RenewalItemResponse]:
+    """Update follow-up status for a PUC renewal record."""
+    item = await OwnerService(session).update_renewal_followup(current_user, record_id, payload)
+    return SuccessResponse(message="Follow-up status updated.", data=item)
+
+
+@router.get("/settings", response_model=SuccessResponse[OwnerSettingsBundleResponse])
+async def get_owner_settings(
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerSettingsBundleResponse]:
+    """Retrieve saved organisation settings, centres, and subscription usage."""
+    data = await OwnerService(session).get_settings_bundle(current_user)
+    return SuccessResponse(message="Settings retrieved.", data=data)
+
+
+@router.put(
+    "/settings/{section_key}",
+    response_model=SuccessResponse[OwnerSettingSectionResponse],
+)
+async def save_owner_setting(
+    section_key: str,
+    payload: OwnerSettingSaveRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerSettingSectionResponse]:
+    """Save configuration for a specific owner settings section."""
+    saved = await OwnerService(session).save_setting(current_user, section_key, payload)
+    return SuccessResponse(message="Settings saved successfully.", data=saved)
+
+
+@router.patch("/settings/profile", response_model=SuccessResponse[dict])
+async def update_owner_profile(
+    payload: OwnerProfileUpdateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[dict]:
+    """Update the logged-in owner's profile details."""
+    updated = await OwnerService(session).update_owner_profile(current_user, payload)
+    return SuccessResponse(message="Profile updated successfully.", data=updated)

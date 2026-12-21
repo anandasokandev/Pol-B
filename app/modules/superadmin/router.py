@@ -1,0 +1,413 @@
+"""Super Admin API router (protected by require_superadmin)."""
+
+from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.dependencies import require_superadmin
+from app.common.constants import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
+from app.common.pagination import PaginationParams
+from app.common.responses import SuccessResponse
+from app.db.session import get_db_session
+from app.modules.superadmin.schemas import (
+    CentreCreateRequest,
+    CentreDetailResponse,
+    CentreListResponse,
+    CentreSummaryResponse,
+    CentreUpdateRequest,
+    ExtendSubscriptionRequest,
+    OrganisationCreateRequest,
+    OrganisationListResponse,
+    OrganisationSummaryResponse,
+    OrganisationUpdateRequest,
+    OverviewResponse,
+    PlanCreateRequest,
+    PlanListResponse,
+    PlanResponse,
+    PlanUpdateRequest,
+    PlatformSettingSectionResponse,
+    PlatformSettingUpdateRequest,
+    RecordPaymentRequest,
+    ReportsResponse,
+    SetOrganisationPasswordRequest,
+    SubscriptionCreateRequest,
+    SubscriptionDetailResponse,
+    SubscriptionListResponse,
+)
+from app.modules.superadmin.service import SuperAdminService
+from app.modules.users.models import User
+
+router = APIRouter(
+    prefix="/superadmin",
+    tags=["Super Admin"],
+    dependencies=[Depends(require_superadmin)],
+)
+
+
+# --- Overview & Reports ---
+@router.get("/overview", response_model=SuccessResponse[OverviewResponse])
+async def get_overview(
+    session: AsyncSession = Depends(get_db_session),
+    _admin: User = Depends(require_superadmin),
+) -> SuccessResponse[OverviewResponse]:
+    """Return live platform overview KPIs, breakdown, and recent organisations."""
+    data = await SuperAdminService(session).get_overview()
+    return SuccessResponse(message="Overview retrieved.", data=data)
+
+
+@router.get("/reports", response_model=SuccessResponse[ReportsResponse])
+async def get_reports(
+    plan: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_db_session),
+    _admin: User = Depends(require_superadmin),
+) -> SuccessResponse[ReportsResponse]:
+    """Return live platform financial and plan performance reports."""
+    data = await SuperAdminService(session).get_reports(plan_filter=plan)
+    return SuccessResponse(message="Reports retrieved.", data=data)
+
+
+# --- Plans ---
+@router.get("/plans", response_model=PlanListResponse)
+async def list_plans(
+    search: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    billing_cycle: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_db_session),
+) -> PlanListResponse:
+    """List subscription plans with subscriber and status counts."""
+    return await SuperAdminService(session).list_plans(
+        search=search,
+        status=status_filter,
+        billing_cycle=billing_cycle,
+    )
+
+
+@router.post(
+    "/plans", response_model=SuccessResponse[PlanResponse], status_code=status.HTTP_201_CREATED
+)
+async def create_plan(
+    payload: PlanCreateRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[PlanResponse]:
+    """Create a new subscription plan."""
+    plan = await SuperAdminService(session).create_plan(payload)
+    return SuccessResponse(message="Plan created successfully.", data=plan)
+
+
+@router.get("/plans/{identifier}", response_model=SuccessResponse[PlanResponse])
+async def get_plan(
+    identifier: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[PlanResponse]:
+    """Get plan details by UUID or slug."""
+    plan = await SuperAdminService(session).get_plan(identifier)
+    return SuccessResponse(message="Plan retrieved.", data=plan)
+
+
+@router.patch("/plans/{identifier}", response_model=SuccessResponse[PlanResponse])
+async def update_plan(
+    identifier: str,
+    payload: PlanUpdateRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[PlanResponse]:
+    """Update a subscription plan."""
+    plan = await SuperAdminService(session).update_plan(identifier, payload)
+    return SuccessResponse(message="Plan updated successfully.", data=plan)
+
+
+@router.post("/plans/{identifier}/archive", response_model=SuccessResponse[PlanResponse])
+async def archive_plan(
+    identifier: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[PlanResponse]:
+    """Archive a subscription plan."""
+    plan = await SuperAdminService(session).archive_plan(identifier)
+    return SuccessResponse(message="Plan archived.", data=plan)
+
+
+# --- Organisations ---
+@router.get("/organisations", response_model=OrganisationListResponse)
+async def list_organisations(
+    page: int = Query(default=DEFAULT_PAGE, ge=1),
+    page_size: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
+    search: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    plan: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_db_session),
+) -> OrganisationListResponse:
+    """List registered organisations with pagination and filters."""
+    return await SuperAdminService(session).list_organisations(
+        PaginationParams(page=page, page_size=page_size),
+        search=search,
+        status=status_filter,
+        plan_name=plan,
+    )
+
+
+@router.post(
+    "/organisations",
+    response_model=SuccessResponse[OrganisationSummaryResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_organisation(
+    payload: OrganisationCreateRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OrganisationSummaryResponse]:
+    """Create a new organisation."""
+    org = await SuperAdminService(session).create_organisation(payload)
+    return SuccessResponse(message="Organisation created successfully.", data=org)
+
+
+@router.patch(
+    "/organisations/{identifier}", response_model=SuccessResponse[OrganisationSummaryResponse]
+)
+async def update_organisation(
+    identifier: str,
+    payload: OrganisationUpdateRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OrganisationSummaryResponse]:
+    """Update an organisation."""
+    org = await SuperAdminService(session).update_organisation(identifier, payload)
+    return SuccessResponse(message="Organisation updated.", data=org)
+
+
+@router.post(
+    "/organisations/{identifier}/suspend",
+    response_model=SuccessResponse[OrganisationSummaryResponse],
+)
+async def suspend_organisation(
+    identifier: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OrganisationSummaryResponse]:
+    """Suspend an organisation."""
+    org = await SuperAdminService(session).set_organisation_status(identifier, "Suspended")
+    return SuccessResponse(message="Organisation suspended.", data=org)
+
+
+@router.post(
+    "/organisations/{identifier}/reactivate",
+    response_model=SuccessResponse[OrganisationSummaryResponse],
+)
+async def reactivate_organisation(
+    identifier: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OrganisationSummaryResponse]:
+    """Reactivate a suspended organisation."""
+    org = await SuperAdminService(session).set_organisation_status(identifier, "Active")
+    return SuccessResponse(message="Organisation reactivated.", data=org)
+
+
+@router.post(
+    "/organisations/{identifier}/set-password",
+    response_model=SuccessResponse[OrganisationSummaryResponse],
+)
+async def set_organisation_password(
+    identifier: str,
+    payload: SetOrganisationPasswordRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OrganisationSummaryResponse]:
+    """Create or reset login credentials for an organisation owner."""
+    org = await SuperAdminService(session).set_organisation_password(identifier, payload)
+    return SuccessResponse(message="Owner password saved successfully.", data=org)
+
+
+# --- Centres ---
+@router.get("/centres", response_model=CentreListResponse)
+async def list_centres(
+    page: int = Query(default=DEFAULT_PAGE, ge=1),
+    page_size: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
+    search: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    organisation: str | None = Query(default=None),
+    district: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_db_session),
+) -> CentreListResponse:
+    """List testing centres with pagination and filters."""
+    return await SuperAdminService(session).list_centres(
+        PaginationParams(page=page, page_size=page_size),
+        search=search,
+        status=status_filter,
+        organisation_name=organisation,
+        district=district,
+    )
+
+
+@router.post(
+    "/centres",
+    response_model=SuccessResponse[CentreSummaryResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_centre(
+    payload: CentreCreateRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[CentreSummaryResponse]:
+    """Create a new testing centre."""
+    centre = await SuperAdminService(session).create_centre(payload)
+    return SuccessResponse(message="Centre created successfully.", data=centre)
+
+
+@router.get("/centres/{identifier}", response_model=SuccessResponse[CentreDetailResponse])
+async def get_centre(
+    identifier: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[CentreDetailResponse]:
+    """Get centre details by UUID or code."""
+    centre = await SuperAdminService(session).get_centre(identifier)
+    return SuccessResponse(message="Centre retrieved.", data=centre)
+
+
+@router.patch("/centres/{identifier}", response_model=SuccessResponse[CentreSummaryResponse])
+async def update_centre(
+    identifier: str,
+    payload: CentreUpdateRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[CentreSummaryResponse]:
+    """Update centre details."""
+    centre = await SuperAdminService(session).update_centre(identifier, payload)
+    return SuccessResponse(message="Centre updated.", data=centre)
+
+
+@router.post(
+    "/centres/{identifier}/restrict", response_model=SuccessResponse[CentreSummaryResponse]
+)
+async def restrict_centre(
+    identifier: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[CentreSummaryResponse]:
+    """Restrict access for a centre."""
+    centre = await SuperAdminService(session).set_centre_status(identifier, "Restricted")
+    return SuccessResponse(message="Centre access restricted.", data=centre)
+
+
+@router.post("/centres/{identifier}/restore", response_model=SuccessResponse[CentreSummaryResponse])
+async def restore_centre(
+    identifier: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[CentreSummaryResponse]:
+    """Restore access for a restricted centre."""
+    centre = await SuperAdminService(session).set_centre_status(identifier, "Active")
+    return SuccessResponse(message="Centre access restored.", data=centre)
+
+
+# --- Subscriptions ---
+@router.get("/subscriptions", response_model=SubscriptionListResponse)
+async def list_subscriptions(
+    page: int = Query(default=DEFAULT_PAGE, ge=1),
+    page_size: int = Query(default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
+    search: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    plan: str | None = Query(default=None),
+    billing_cycle: str | None = Query(default=None),
+    session: AsyncSession = Depends(get_db_session),
+) -> SubscriptionListResponse:
+    """List organisation subscriptions with pagination and filters."""
+    return await SuperAdminService(session).list_subscriptions(
+        PaginationParams(page=page, page_size=page_size),
+        search=search,
+        status=status_filter,
+        plan_name=plan,
+        billing_cycle=billing_cycle,
+    )
+
+
+@router.post(
+    "/subscriptions",
+    response_model=SuccessResponse[SubscriptionDetailResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_subscription(
+    payload: SubscriptionCreateRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[SubscriptionDetailResponse]:
+    """Assign a subscription to an organisation."""
+    sub = await SuperAdminService(session).create_subscription(payload)
+    return SuccessResponse(message="Subscription assigned.", data=sub)
+
+
+@router.get(
+    "/subscriptions/{identifier}", response_model=SuccessResponse[SubscriptionDetailResponse]
+)
+async def get_subscription(
+    identifier: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[SubscriptionDetailResponse]:
+    """Get subscription details by UUID or code."""
+    sub = await SuperAdminService(session).get_subscription(identifier)
+    return SuccessResponse(message="Subscription retrieved.", data=sub)
+
+
+@router.post(
+    "/subscriptions/{identifier}/renew",
+    response_model=SuccessResponse[SubscriptionDetailResponse],
+)
+async def renew_subscription(
+    identifier: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[SubscriptionDetailResponse]:
+    """Renew a subscription."""
+    sub = await SuperAdminService(session).renew_subscription(identifier)
+    return SuccessResponse(message="Subscription renewed.", data=sub)
+
+
+@router.post(
+    "/subscriptions/{identifier}/cancel",
+    response_model=SuccessResponse[SubscriptionDetailResponse],
+)
+async def cancel_subscription(
+    identifier: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[SubscriptionDetailResponse]:
+    """Cancel a subscription."""
+    sub = await SuperAdminService(session).cancel_subscription(identifier)
+    return SuccessResponse(message="Subscription cancelled.", data=sub)
+
+
+@router.post(
+    "/subscriptions/{identifier}/extend",
+    response_model=SuccessResponse[SubscriptionDetailResponse],
+)
+async def extend_subscription(
+    identifier: str,
+    payload: ExtendSubscriptionRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[SubscriptionDetailResponse]:
+    """Extend a subscription or trial validity."""
+    sub = await SuperAdminService(session).extend_subscription(identifier, payload)
+    return SuccessResponse(message="Subscription validity extended.", data=sub)
+
+
+@router.post(
+    "/subscriptions/{identifier}/record-payment",
+    response_model=SuccessResponse[SubscriptionDetailResponse],
+)
+async def record_payment(
+    identifier: str,
+    payload: RecordPaymentRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[SubscriptionDetailResponse]:
+    """Record a verified payment against a subscription."""
+    sub = await SuperAdminService(session).record_payment(identifier, payload)
+    return SuccessResponse(message="Payment recorded.", data=sub)
+
+
+# --- Platform Settings ---
+@router.get("/settings", response_model=SuccessResponse[list[PlatformSettingSectionResponse]])
+async def list_settings(
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[list[PlatformSettingSectionResponse]]:
+    """Retrieve all persisted platform settings sections."""
+    items = await SuperAdminService(session).list_settings()
+    return SuccessResponse(message="Settings retrieved.", data=items)
+
+
+@router.put(
+    "/settings/{section_key}",
+    response_model=SuccessResponse[PlatformSettingSectionResponse],
+)
+async def upsert_setting(
+    section_key: str,
+    payload: PlatformSettingUpdateRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[PlatformSettingSectionResponse]:
+    """Persist configuration for a platform settings section."""
+    item = await SuperAdminService(session).upsert_setting(section_key, payload)
+    return SuccessResponse(message="Settings saved.", data=item)
