@@ -32,6 +32,7 @@ from app.modules.owner.schemas import (
     InsuranceOverviewResponse,
     InsurancePolicyCreateRequest,
     InsurancePolicyResponse,
+    InsurancePolicyUpdateRequest,
     OwnerCentreCreateRequest,
     OwnerCentreDetailResponse,
     OwnerCentreListResponse,
@@ -52,6 +53,7 @@ from app.modules.owner.schemas import (
     OwnerStaffUpdateRequest,
     OwnerSubscriptionStatusResponse,
     PincodeLookupResponse,
+    PolicyOcrExtractResponse,
     PucOcrExtractResponse,
     PucPhoneLookupResponse,
     PucRecordCreateRequest,
@@ -212,6 +214,20 @@ async def get_uploaded_quotation(filename: str) -> FileResponse:
 
 
 @router.post(
+    "/insurance/policies/ocr",
+    response_model=SuccessResponse[PolicyOcrExtractResponse],
+)
+async def extract_policy_ocr(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_active_user),
+) -> SuccessResponse[PolicyOcrExtractResponse]:
+    """Extract policy fields from an uploaded insurance PDF or image."""
+    _ = current_user
+    data = await OwnerService.__new__(OwnerService).extract_policy_ocr(file)
+    return SuccessResponse(message="Policy OCR complete.", data=data)
+
+
+@router.post(
     "/insurance/policies",
     response_model=SuccessResponse[InsurancePolicyResponse],
     status_code=status.HTTP_201_CREATED,
@@ -224,6 +240,48 @@ async def create_insurance_policy(
     """Add a new motor insurance policy."""
     policy = await OwnerService(session).create_insurance_policy(current_user, payload)
     return SuccessResponse(message="Insurance policy saved.", data=policy)
+
+
+@router.patch(
+    "/insurance/policies/{policy_id}",
+    response_model=SuccessResponse[InsurancePolicyResponse],
+)
+async def update_insurance_policy(
+    policy_id: uuid.UUID,
+    payload: InsurancePolicyUpdateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[InsurancePolicyResponse]:
+    """Update an existing motor insurance policy."""
+    policy = await OwnerService(session).update_insurance_policy(current_user, policy_id, payload)
+    return SuccessResponse(message="Insurance policy updated.", data=policy)
+
+
+@router.post(
+    "/insurance/policies/{policy_id}/document",
+    response_model=SuccessResponse[InsurancePolicyResponse],
+)
+async def upload_policy_document(
+    policy_id: uuid.UUID,
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[InsurancePolicyResponse]:
+    """Upload a PDF/image policy document."""
+    policy = await OwnerService(session).upload_policy_document(current_user, policy_id, file)
+    return SuccessResponse(message="Policy document uploaded.", data=policy)
+
+
+@router.get("/uploads/policies/{filename}")
+async def get_uploaded_policy_document(filename: str) -> FileResponse:
+    """Serve an uploaded policy document from local storage."""
+    safe_name = Path(filename).name
+    if safe_name != filename or ".." in filename:
+        raise NotFoundException(message="Policy document not found.", error_code="FILE_NOT_FOUND")
+    file_path = Path(__file__).resolve().parents[3] / "uploads" / "policies" / safe_name
+    if not file_path.is_file():
+        raise NotFoundException(message="Policy document not found.", error_code="FILE_NOT_FOUND")
+    return FileResponse(file_path)
 
 
 @router.get("/puc-records", response_model=SuccessResponse[PucRecordListResponse])

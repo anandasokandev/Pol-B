@@ -3,6 +3,7 @@
 import uuid
 from datetime import datetime
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
@@ -34,6 +35,8 @@ class UserResponse(BaseModel):
     last_login_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
+    desk_role: Literal["Owner", "Manager", "Operator"] | None = None
+    assigned_centre_ids: list[uuid.UUID] = Field(default_factory=list)
 
 
 class UserCreateRequest(BaseModel):

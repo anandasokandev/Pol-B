@@ -297,6 +297,10 @@ class InsurancePolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Numeric(12, 2), default=Decimal("0.00"), nullable=False
     )
     expiry_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    od_expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    tp_expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    document_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    document_name: Mapped[str | None] = mapped_column(String(150), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="Active", index=True, nullable=False)
     notes: Mapped[str | None] = mapped_column(String(255), nullable=True)
 

@@ -96,11 +96,20 @@ async def logout(
 )
 async def get_me(
     current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
 ) -> SuccessResponse[UserResponse]:
     """Return the currently authenticated user's profile."""
+    from app.modules.owner.repository import OwnerRepository
+
+    desk_role, assigned_centre_ids = await OwnerRepository(session).get_desk_access_for_user(
+        current_user
+    )
+    user_resp = UserResponse.model_validate(current_user).model_copy(
+        update={"desk_role": desk_role, "assigned_centre_ids": assigned_centre_ids}
+    )
     return SuccessResponse(
         message="Current user retrieved.",
-        data=UserResponse.model_validate(current_user),
+        data=user_resp,
     )
 
 

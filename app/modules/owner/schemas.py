@@ -3,8 +3,9 @@
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class OwnerCentreOption(BaseModel):
@@ -57,9 +58,16 @@ class PucRecordCreateRequest(BaseModel):
     fuel_type: str | None = Field(default=None, max_length=30)
     certificate_number: str | None = Field(default=None, max_length=60)
     test_fee: Decimal = Field(default=Decimal("0.00"), ge=0)
-    status: str = Field(default="Passed")
+    status: Literal["Passed", "Failed"] = Field(default="Passed")
     valid_until: datetime | None = None
     notes: str | None = Field(default=None, max_length=255)
+
+    @field_validator("customer_name", "rc_number", mode="before")
+    @classmethod
+    def _strip_required_text(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
 
 class OwnerOverviewResponse(BaseModel):
@@ -659,6 +667,10 @@ class InsurancePolicyResponse(BaseModel):
     policy_type: str
     premium_amount: float
     expiry_date: date
+    od_expiry_date: date | None = None
+    tp_expiry_date: date | None = None
+    document_url: str | None = None
+    document_name: str | None = None
     status: str
     notes: str | None = None
 
@@ -729,4 +741,34 @@ class InsurancePolicyCreateRequest(BaseModel):
     policy_type: str = Field(default="Comprehensive", max_length=40)
     premium_amount: Decimal = Field(default=Decimal("0.00"), ge=0)
     expiry_date: date
+    od_expiry_date: date | None = None
+    tp_expiry_date: date | None = None
     notes: str | None = Field(default=None, max_length=255)
+
+
+class InsurancePolicyUpdateRequest(BaseModel):
+    """Update an existing motor insurance policy."""
+
+    insurer: str | None = Field(default=None, min_length=2, max_length=120)
+    policy_number: str | None = Field(default=None, max_length=80)
+    policy_type: str | None = Field(default=None, max_length=40)
+    premium_amount: Decimal | None = Field(default=None, ge=0)
+    expiry_date: date | None = None
+    od_expiry_date: date | None = None
+    tp_expiry_date: date | None = None
+    status: str | None = Field(default=None, pattern="^(Active|Cancelled)$")
+    notes: str | None = Field(default=None, max_length=255)
+
+
+class PolicyOcrExtractResponse(BaseModel):
+    """Extracted motor insurance policy fields from uploaded PDF or image."""
+
+    rc_number: str | None = None
+    customer_name: str | None = None
+    insurer: str | None = None
+    policy_number: str | None = None
+    policy_type: str | None = None
+    premium_amount: float | None = None
+    od_expiry_date: date | None = None
+    tp_expiry_date: date | None = None
+    raw_text: str = ""

@@ -29,13 +29,59 @@ class OwnerRepository:
         self.session = session
 
     async def get_owned_organisation(self, user_id: uuid.UUID) -> Organisation | None:
-        """Fetch the organisation owned by the given user."""
+        """Fetch the organisation owned by or assigned via active CentreStaff to the user."""
         stmt = (
             select(Organisation)
             .where(Organisation.owner_user_id == user_id)
             .options(selectinload(Organisation.centres))
         )
-        return (await self.session.execute(stmt)).scalar_one_or_none()
+        org = (await self.session.execute(stmt)).scalar_one_or_none()
+        if org is not None:
+            return org
+
+        staff_stmt = (
+            select(Organisation)
+            .join(Centre, Centre.organisation_id == Organisation.id)
+            .join(CentreStaff, CentreStaff.centre_id == Centre.id)
+            .where(
+                CentreStaff.user_id == user_id,
+                CentreStaff.is_active.is_(True),
+            )
+            .options(selectinload(Organisation.centres))
+            .limit(1)
+        )
+        return (await self.session.execute(staff_stmt)).scalar_one_or_none()
+
+    async def get_desk_access_for_user(
+        self, user: User
+    ) -> tuple[str | None, list[uuid.UUID]]:
+        """Resolve (desk_role, assigned_centre_ids) for a non-superadmin user."""
+        if user.is_superadmin:
+            return None, []
+
+        owner_stmt = (
+            select(Organisation)
+            .where(Organisation.owner_user_id == user.id)
+            .options(selectinload(Organisation.centres))
+        )
+        org = (await self.session.execute(owner_stmt)).scalar_one_or_none()
+        if org is not None:
+            return "Owner", [c.id for c in org.centres]
+
+        staff_rows = (
+            await self.session.execute(
+                select(CentreStaff).where(
+                    CentreStaff.user_id == user.id,
+                    CentreStaff.is_active.is_(True),
+                )
+            )
+        ).scalars().all()
+        if not staff_rows:
+            return None, []
+
+        roles = {row.role for row in staff_rows}
+        desk_role = "Manager" if "Manager" in roles else "Operator"
+        return desk_role, [row.centre_id for row in staff_rows]
 
     async def get_owned_centre(
         self, organisation_id: uuid.UUID, centre_id: uuid.UUID
@@ -137,6 +183,7 @@ class OwnerRepository:
                     PucRecord.rc_number.ilike(term),
                     PucRecord.customer_name.ilike(term),
                     PucRecord.customer_phone.ilike(term),
+                    PucRecord.certificate_number.ilike(term),
                 )
             )
         if date_range:
@@ -622,15 +669,35 @@ class OwnerRepository:
         )
         return (await self.session.execute(stmt)).scalar_one_or_none()
 
+    async def get_owned_record_by_certificate_number(
+        self, organisation_id: uuid.UUID, certificate_number: str
+    ) -> PucRecord | None:
+        """Fetch an existing PUC record in the organisation by certificate number."""
+        stmt = (
+            select(PucRecord)
+            .where(
+                PucRecord.organisation_id == organisation_id,
+                PucRecord.certificate_number.ilike(certificate_number.strip()),
+            )
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
     async def get_owned_customer_by_phone(
         self, organisation_id: uuid.UUID, phone: str
     ) -> CustomerProfile | None:
-        """Fetch a customer profile in the organisation by phone number."""
+        """Fetch a customer profile in the organisation by normalized last-10-digit phone."""
+        digits = "".join(ch for ch in phone if ch.isdigit())
+        phone_filter = (
+            CustomerProfile.phone.ilike(f"%{digits[-10:]}")
+            if len(digits) >= 10
+            else CustomerProfile.phone == phone
+        )
         stmt = (
             select(CustomerProfile)
             .where(
                 CustomerProfile.organisation_id == organisation_id,
-                CustomerProfile.phone == phone,
+                phone_filter,
             )
             .limit(1)
         )
@@ -871,5 +938,19 @@ class OwnerRepository:
                 InsuranceEnquiry.organisation_id == organisation_id,
             )
             .options(selectinload(InsuranceEnquiry.centre))
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def get_owned_policy(
+        self, organisation_id: uuid.UUID, policy_id: uuid.UUID
+    ) -> InsurancePolicy | None:
+        """Fetch an insurance policy belonging to the owner's organisation."""
+        stmt = (
+            select(InsurancePolicy)
+            .where(
+                InsurancePolicy.id == policy_id,
+                InsurancePolicy.organisation_id == organisation_id,
+            )
+            .options(selectinload(InsurancePolicy.centre))
         )
         return (await self.session.execute(stmt)).scalar_one_or_none()

@@ -120,8 +120,17 @@ class AuthService:
         await self.session.commit()
         await self.session.refresh(user)
 
+        from app.modules.owner.repository import OwnerRepository
+
+        desk_role, assigned_centre_ids = await OwnerRepository(
+            self.session
+        ).get_desk_access_for_user(user)
+        user_resp = UserResponse.model_validate(user).model_copy(
+            update={"desk_role": desk_role, "assigned_centre_ids": assigned_centre_ids}
+        )
+
         logger.info("User logged in", extra={"extra_fields": {"user_id": str(user.id)}})
-        return AuthResponse(tokens=tokens, user=UserResponse.model_validate(user))
+        return AuthResponse(tokens=tokens, user=user_resp)
 
     async def refresh_tokens(
         self,
