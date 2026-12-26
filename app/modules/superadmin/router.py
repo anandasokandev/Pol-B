@@ -124,6 +124,16 @@ async def archive_plan(
     return SuccessResponse(message="Plan archived.", data=plan)
 
 
+@router.post("/plans/{identifier}/restore", response_model=SuccessResponse[PlanResponse])
+async def restore_plan(
+    identifier: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[PlanResponse]:
+    """Restore an archived subscription plan."""
+    plan = await SuperAdminService(session).restore_plan(identifier)
+    return SuccessResponse(message="Plan restored.", data=plan)
+
+
 # --- Organisations ---
 @router.get("/organisations", response_model=OrganisationListResponse)
 async def list_organisations(

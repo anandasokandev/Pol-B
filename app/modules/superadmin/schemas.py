@@ -103,6 +103,7 @@ class OrganisationSummaryResponse(BaseModel):
     name: str
     owner_name: str
     owner_phone: str
+    owner_email: str | None = None
     owner_user_id: uuid.UUID | None = None
     has_login_account: bool = False
     plan_name: str | None = None
@@ -117,6 +118,7 @@ class OrganisationSummaryResponse(BaseModel):
     yearly_price: Decimal | None = None
     centres_used: int = 0
     centres_limit: int = 0
+    purchased_centres: int | None = None
     status: str
     created_at: datetime
 
@@ -144,6 +146,7 @@ class OrganisationCreateRequest(BaseModel):
     plan_id: uuid.UUID | None = None
     billing_cycle: str = Field(default="Monthly", pattern=r"^(Monthly|Yearly)$")
     is_trial: bool = False
+    purchased_centres: int | None = Field(default=None, ge=1)
     payment_amount: Decimal | None = Field(default=None, ge=0)
     payment_reference: str | None = Field(default=None, max_length=100)
 
@@ -161,6 +164,7 @@ class OrganisationUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=150)
     owner_name: str | None = Field(default=None, min_length=1, max_length=150)
     owner_phone: str | None = Field(default=None, min_length=10, max_length=20)
+    owner_email: EmailStr | None = None
 
 
 class CentreStaffResponse(BaseModel):
@@ -189,6 +193,7 @@ class CentreSummaryResponse(BaseModel):
     puc_records_count: int = 0
     last_active_at: datetime | None = None
     status: str
+    insurance_enabled: bool = False
     created_at: datetime
 
 
@@ -218,6 +223,7 @@ class CentreCreateRequest(BaseModel):
     district: str = Field(min_length=1, max_length=100)
     address: str = Field(min_length=1, max_length=255)
     phone: str = Field(min_length=10, max_length=20)
+    insurance_enabled: bool = False
 
 
 class CentreUpdateRequest(BaseModel):
@@ -227,6 +233,7 @@ class CentreUpdateRequest(BaseModel):
     district: str | None = Field(default=None, min_length=1, max_length=100)
     address: str | None = Field(default=None, min_length=1, max_length=255)
     phone: str | None = Field(default=None, min_length=10, max_length=20)
+    insurance_enabled: bool | None = None
 
 
 class SubscriptionEventResponse(BaseModel):
@@ -258,6 +265,7 @@ class SubscriptionSummaryResponse(BaseModel):
     access_after_expiry: str
     payment_status: str
     status: str
+    purchased_centres: int | None = None
 
 
 class SubscriptionDetailResponse(SubscriptionSummaryResponse):
@@ -294,6 +302,7 @@ class SubscriptionCreateRequest(BaseModel):
     duration_days: int = Field(default=30, ge=1)
     grace_period_days: int = Field(default=7, ge=0)
     is_trial: bool = False
+    purchased_centres: int | None = Field(default=None, ge=1)
 
 
 class RecordPaymentRequest(BaseModel):

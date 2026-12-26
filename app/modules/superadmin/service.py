@@ -173,7 +173,24 @@ class SuperAdminService:
         await self.session.refresh(plan)
         return PlanResponse.model_validate(plan)
 
+    async def restore_plan(self, identifier: str) -> PlanResponse:
+        plan = await self.repo.get_plan(identifier)
+        if plan is None:
+            raise NotFoundException("Plan not found.")
+        plan.status = "Active"
+        await self.session.commit()
+        await self.session.refresh(plan)
+        return PlanResponse.model_validate(plan)
+
     # --- Organisations ---
+    @staticmethod
+    def _effective_centres_limit(sub: Subscription | None) -> int:
+        if sub is None or sub.plan is None:
+            return 0
+        if sub.plan.pricing_model == "Per-Centre" and sub.purchased_centres is not None:
+            return sub.purchased_centres
+        return sub.plan.max_centres
+
     def _map_org_summary(self, org: Organisation) -> OrganisationSummaryResponse:
         sorted_subs = sorted(org.subscriptions, key=lambda s: s.created_at, reverse=True)
         latest_sub = sorted_subs[0] if sorted_subs else None
@@ -189,6 +206,7 @@ class SuperAdminService:
             name=org.name,
             owner_name=org.owner_name,
             owner_phone=org.owner_phone,
+            owner_email=org.owner_user.email if org.owner_user else None,
             owner_user_id=org.owner_user_id,
             has_login_account=org.owner_user_id is not None,
             plan_name=latest_sub.plan.name if latest_sub and latest_sub.plan else None,
@@ -210,7 +228,8 @@ class SuperAdminService:
             ),
             yearly_price=(latest_sub.plan.yearly_price if latest_sub and latest_sub.plan else None),
             centres_used=len(org.centres),
-            centres_limit=latest_sub.plan.max_centres if latest_sub and latest_sub.plan else 0,
+            centres_limit=self._effective_centres_limit(latest_sub),
+            purchased_centres=latest_sub.purchased_centres if latest_sub else None,
             status=org.status,
             created_at=org.created_at,
         )
@@ -301,6 +320,9 @@ class SuperAdminService:
                 if has_paid
                 else ("Not due" if payload.is_trial else "Pending"),
                 status="Trial" if payload.is_trial else "Active",
+                purchased_centres=(
+                    payload.purchased_centres if plan.pricing_model == "Per-Centre" else None
+                ),
             )
             self.session.add(sub)
             await self.session.flush()
@@ -409,6 +431,13 @@ class SuperAdminService:
                 org.owner_phone = clean_phone
                 if owner_user is not None:
                     owner_user.phone = clean_phone
+        if payload.owner_email is not None:
+            normalized_email = payload.owner_email.strip().lower()
+            if owner_user is not None and normalized_email != (owner_user.email or "").lower():
+                existing_email = await self.user_repo.get_by_email(normalized_email)
+                if existing_email is not None and existing_email.id != owner_user.id:
+                    raise DuplicateRecordException("A user with this email already exists.")
+                owner_user.email = normalized_email
 
         await self.session.commit()
         loaded = await self.repo.get_organisation(str(org.id))
@@ -446,6 +475,7 @@ class SuperAdminService:
             puc_records_count=centre.puc_records_count,
             last_active_at=centre.last_active_at,
             status=centre.status,
+            insurance_enabled=centre.insurance_enabled,
             created_at=centre.created_at,
         )
 
@@ -531,6 +561,7 @@ class SuperAdminService:
             address=payload.address.strip(),
             phone=payload.phone.strip(),
             status="Active",
+            insurance_enabled=payload.insurance_enabled,
         )
         self.session.add(centre)
         await self.session.commit()
@@ -552,6 +583,8 @@ class SuperAdminService:
             centre.address = payload.address.strip()
         if payload.phone is not None:
             centre.phone = payload.phone.strip()
+        if payload.insurance_enabled is not None:
+            centre.insurance_enabled = payload.insurance_enabled
         await self.session.commit()
         loaded = await self.repo.get_centre(str(centre.id))
         assert loaded is not None
@@ -583,6 +616,7 @@ class SuperAdminService:
             access_after_expiry=sub.access_after_expiry,
             payment_status=sub.payment_status,
             status=sub.status,
+            purchased_centres=sub.purchased_centres,
         )
 
     async def list_subscriptions(
@@ -617,12 +651,18 @@ class SuperAdminService:
             raise NotFoundException("Subscription not found.")
         staff_used = await self.repo.get_org_staff_count(sub.organisation_id)
         summary = self._map_subscription_summary(sub)
+        centres_used = len(sub.organisation.centres) if sub.organisation else 0
+        staff_multiplier = (
+            max(1, sub.purchased_centres or centres_used)
+            if sub.plan and sub.plan.pricing_model == "Per-Centre"
+            else 1
+        )
         return SubscriptionDetailResponse(
             **summary.model_dump(),
-            centres_used=len(sub.organisation.centres) if sub.organisation else 0,
-            centres_limit=sub.plan.max_centres if sub.plan else 0,
+            centres_used=centres_used,
+            centres_limit=self._effective_centres_limit(sub),
             staff_used=staff_used,
-            staff_limit=sub.plan.max_staff if sub.plan else 0,
+            staff_limit=(sub.plan.max_staff * staff_multiplier) if sub.plan else 0,
             ocr_used=sub.ocr_used,
             ocr_limit=sub.plan.ocr_scans_per_month if sub.plan else 0,
             storage_used_gb=round(sub.storage_used_mb / 1024, 2),
@@ -651,7 +691,12 @@ class SuperAdminService:
             grace_period_days=payload.grace_period_days,
             payment_status="Not due" if payload.is_trial else "Pending",
             status="Trial" if payload.is_trial else "Active",
+            purchased_centres=(
+                payload.purchased_centres if plan.pricing_model == "Per-Centre" else None
+            ),
         )
+        if org.status != "Suspended":
+            org.status = "Trial" if payload.is_trial else "Active"
         self.session.add(sub)
         await self.session.flush()
         self.session.add(
@@ -674,6 +719,8 @@ class SuperAdminService:
         base = max(sub.expires_at, utc_now())
         sub.expires_at = base + timedelta(days=days)
         sub.status = "Active"
+        if sub.organisation is not None and sub.organisation.status != "Suspended":
+            sub.organisation.status = "Active"
         self.session.add(
             SubscriptionEvent(
                 subscription_id=sub.id,

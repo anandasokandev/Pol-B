@@ -16,6 +16,7 @@ class OwnerCentreOption(BaseModel):
     name: str
     district: str
     status: str
+    insurance_enabled: bool = False
 
 
 class OwnerActivityPoint(BaseModel):
@@ -501,6 +502,7 @@ class OwnerSubscriptionStatusResponse(BaseModel):
     billing_cycle: str | None = None
     expires_at: datetime | None = None
     is_owner: bool = False
+    insurance_enabled: bool = False
     admin_contact: AdminContactInfo
 
 

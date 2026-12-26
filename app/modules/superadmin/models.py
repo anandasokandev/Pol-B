@@ -59,6 +59,7 @@ class Organisation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     owner_phone: Mapped[str] = mapped_column(String(20), nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="Active", index=True, nullable=False)
 
+    owner_user: Mapped["User | None"] = relationship(foreign_keys=[owner_user_id])
     centres: Mapped[list["Centre"]] = relationship(
         back_populates="organisation",
         cascade="all, delete-orphan",
@@ -86,6 +87,9 @@ class Centre(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     address: Mapped[str] = mapped_column(String(255), nullable=False)
     phone: Mapped[str] = mapped_column(String(20), nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="Active", index=True, nullable=False)
+    insurance_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
     puc_records_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_active_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -149,6 +153,7 @@ class Subscription(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     payment_status: Mapped[str] = mapped_column(String(20), default="Verified", nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="Active", index=True, nullable=False)
+    purchased_centres: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ocr_used: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     storage_used_mb: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 

@@ -59,6 +59,10 @@ class SuperAdminRepository:
             stmt = stmt.where(Plan.status == status)
         if billing_cycle == "Custom":
             stmt = stmt.where(Plan.is_custom.is_(True))
+        elif billing_cycle == "Monthly":
+            stmt = stmt.where(Plan.monthly_price.is_not(None), Plan.is_custom.is_(False))
+        elif billing_cycle == "Yearly":
+            stmt = stmt.where(Plan.yearly_price.is_not(None), Plan.is_custom.is_(False))
         if search:
             stmt = stmt.where(Plan.name.ilike(f"%{search.strip()}%"))
 
@@ -130,6 +134,7 @@ class SuperAdminRepository:
             select(Organisation)
             .where(*filters)
             .options(
+                selectinload(Organisation.owner_user),
                 selectinload(Organisation.centres),
                 selectinload(Organisation.subscriptions).selectinload(Subscription.plan),
             )
@@ -148,6 +153,7 @@ class SuperAdminRepository:
         except ValueError:
             stmt = select(Organisation).where(func.upper(Organisation.code) == identifier.upper())
         stmt = stmt.options(
+            selectinload(Organisation.owner_user),
             selectinload(Organisation.centres),
             selectinload(Organisation.subscriptions).selectinload(Subscription.plan),
         )
@@ -363,6 +369,7 @@ class SuperAdminRepository:
                 await self.session.execute(
                     select(Organisation)
                     .options(
+                        selectinload(Organisation.owner_user),
                         selectinload(Organisation.centres),
                         selectinload(Organisation.subscriptions).selectinload(Subscription.plan),
                     )

@@ -159,6 +159,25 @@ class OwnerService:
             return list(ctx.org.centres)
         return [c for c in ctx.org.centres if c.id in ctx.allowed_centre_ids]
 
+    def _ensure_insurance_enabled(
+        self, ctx: OrgAccessContext, centre_id: uuid.UUID | None = None
+    ) -> set[uuid.UUID]:
+        enabled_ids = {c.id for c in self._visible_centres(ctx) if c.insurance_enabled}
+        if centre_id is not None:
+            if centre_id not in enabled_ids:
+                raise ForbiddenException(
+                    message="Insurance module is not enabled for this centre. Contact Super Admin.",
+                    error_code="INSURANCE_NOT_ENABLED",
+                )
+        elif not enabled_ids:
+            raise ForbiddenException(
+                message=(
+                    "Insurance module is not enabled for any of your centres. Contact Super Admin."
+                ),
+                error_code="INSURANCE_NOT_ENABLED",
+            )
+        return enabled_ids
+
     def _map_record(self, rec: PucRecord, centre_name: str | None = None) -> PucRecordResponse:
         return PucRecordResponse(
             id=rec.id,
@@ -228,8 +247,10 @@ class OwnerService:
                 name=c.name,
                 district=c.district,
                 status=c.status,
+                insurance_enabled=c.insurance_enabled,
             )
             for c in self._visible_centres(ctx)
+            if c.insurance_enabled
         ]
 
         return OwnerOverviewResponse(
@@ -375,8 +396,10 @@ class OwnerService:
                 name=c.name,
                 district=c.district,
                 status=c.status,
+                insurance_enabled=c.insurance_enabled,
             )
             for c in self._visible_centres(ctx)
+            if c.insurance_enabled
         ]
         total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
 
@@ -473,10 +496,19 @@ class OwnerService:
                 ),
                 error_code="NO_ACTIVE_SUBSCRIPTION",
             )
-        if sub.plan and len(org.centres) >= sub.plan.max_centres:
+        effective_max_centres = (
+            sub.purchased_centres
+            if (
+                sub.plan
+                and sub.plan.pricing_model == "Per-Centre"
+                and sub.purchased_centres is not None
+            )
+            else (sub.plan.max_centres if sub.plan else 0)
+        )
+        if sub.plan and len(org.centres) >= effective_max_centres:
             raise BusinessRuleException(
                 message=(
-                    f"Centre limit ({sub.plan.max_centres}) reached for your "
+                    f"Centre limit ({effective_max_centres}) reached for your "
                     f"current plan ({sub.plan.name})."
                 ),
                 error_code="CENTRE_LIMIT_REACHED",
@@ -662,8 +694,10 @@ class OwnerService:
                 name=c.name,
                 district=c.district,
                 status=c.status,
+                insurance_enabled=c.insurance_enabled,
             )
             for c in self._visible_centres(ctx)
+            if c.insurance_enabled
         ]
 
         return OwnerStaffListResponse(
@@ -1166,6 +1200,7 @@ class OwnerService:
         if centre is None:
             raise NotFoundException("Centre not found in your organisation.")
         self._ensure_centre_allowed(ctx, centre.id)
+        self._ensure_insurance_enabled(ctx, centre.id)
 
         tx = FinanceTransaction(
             organisation_id=org.id,
@@ -1223,6 +1258,7 @@ class OwnerService:
         if centre is None:
             raise NotFoundException("Centre not found in your organisation.")
         self._ensure_centre_allowed(ctx, centre.id)
+        self._ensure_insurance_enabled(ctx, centre.id)
 
         totals = await self.repo.get_day_cash_totals(org.id, centre.id, payload.closing_date)
         cash_col = Decimal(str(totals["cash_collections"]))
@@ -1345,8 +1381,10 @@ class OwnerService:
                 name=c.name,
                 district=c.district,
                 status=c.status,
+                insurance_enabled=c.insurance_enabled,
             )
             for c in self._visible_centres(ctx)
+            if c.insurance_enabled
         ]
         total = res["total"]
         total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
@@ -1526,8 +1564,10 @@ class OwnerService:
                 name=c.name,
                 district=c.district,
                 status=c.status,
+                insurance_enabled=c.insurance_enabled,
             )
             for c in self._visible_centres(ctx)
+            if c.insurance_enabled
         ]
         total = res["total"]
         total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
@@ -1664,8 +1704,10 @@ class OwnerService:
                 name=c.name,
                 district=c.district,
                 status=c.status,
+                insurance_enabled=c.insurance_enabled,
             )
             for c in self._visible_centres(ctx)
+            if c.insurance_enabled
         ]
         total = res["total"]
         total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
@@ -1752,6 +1794,14 @@ class OwnerService:
         sub = await self.repo.get_latest_subscription(org.id)
         centres_count = len(org.centres)
         now = utc_now()
+        if is_owner:
+            insurance_enabled = any(c.insurance_enabled for c in org.centres)
+        else:
+            _, assigned_ids = await self.repo.get_desk_access_for_user(current_user)
+            assigned_set = set(assigned_ids)
+            insurance_enabled = any(
+                c.insurance_enabled for c in org.centres if c.id in assigned_set
+            )
 
         if sub is None:
             return OwnerSubscriptionStatusResponse(
@@ -1761,6 +1811,7 @@ class OwnerService:
                 status="None",
                 centres_count=centres_count,
                 is_owner=is_owner,
+                insurance_enabled=insurance_enabled,
                 admin_contact=admin_contact,
             )
 
@@ -1773,7 +1824,11 @@ class OwnerService:
         pricing_model = plan.pricing_model if plan else "Flat"
         monthly_price = float(plan.monthly_price or 0) if plan else 0.0
         yearly_price = float(plan.yearly_price or 0) if plan else 0.0
-        multiplier = max(1, centres_count) if pricing_model == "Per-Centre" else 1
+        multiplier = (
+            max(1, sub.purchased_centres or centres_count)
+            if pricing_model == "Per-Centre"
+            else 1
+        )
 
         effective_status = "Expired" if is_expired else sub.status
         if is_expiring_soon and effective_status == "Active":
@@ -1796,6 +1851,7 @@ class OwnerService:
             billing_cycle=sub.billing_cycle,
             expires_at=sub.expires_at,
             is_owner=is_owner,
+            insurance_enabled=insurance_enabled,
             admin_contact=admin_contact,
         )
 
@@ -1816,9 +1872,17 @@ class OwnerService:
                 billing_cycle=sub.billing_cycle,
                 expires_at=sub.expires_at,
                 centres_used=len(org.centres),
-                centres_limit=sub.plan.max_centres,
+                centres_limit=(
+                    sub.purchased_centres
+                    if sub.plan.pricing_model == "Per-Centre" and sub.purchased_centres is not None
+                    else sub.plan.max_centres
+                ),
                 staff_used=len(unique_staff) + 1,
-                staff_limit=sub.plan.max_staff,
+                staff_limit=(
+                    sub.plan.max_staff * max(1, sub.purchased_centres or len(org.centres))
+                    if sub.plan.pricing_model == "Per-Centre"
+                    else sub.plan.max_staff
+                ),
             )
 
         centres = [
@@ -1828,8 +1892,10 @@ class OwnerService:
                 name=c.name,
                 district=c.district,
                 status=c.status,
+                insurance_enabled=c.insurance_enabled,
             )
             for c in self._visible_centres(ctx)
+            if c.insurance_enabled
         ]
 
         return OwnerSettingsBundleResponse(
@@ -2190,14 +2256,14 @@ class OwnerService:
             if owned_centre is None:
                 raise NotFoundException("Centre not found in your organisation.")
             self._ensure_centre_allowed(ctx, centre_id)
+        enabled_insurance_ids = self._ensure_insurance_enabled(ctx, centre_id)
 
         effective_centre_id = centre_id
         if (
             effective_centre_id is None
-            and ctx.allowed_centre_ids is not None
-            and len(ctx.allowed_centre_ids) == 1
+            and len(enabled_insurance_ids) == 1
         ):
-            effective_centre_id = next(iter(ctx.allowed_centre_ids))
+            effective_centre_id = next(iter(enabled_insurance_ids))
 
         enquiries = await self.repo.list_insurance_enquiries(
             org.id, centre_id=effective_centre_id
@@ -2205,9 +2271,9 @@ class OwnerService:
         policies = await self.repo.list_insurance_policies(
             org.id, centre_id=effective_centre_id
         )
-        if ctx.allowed_centre_ids is not None and centre_id is None:
-            enquiries = [e for e in enquiries if e.centre_id in ctx.allowed_centre_ids]
-            policies = [p for p in policies if p.centre_id in ctx.allowed_centre_ids]
+        if centre_id is None:
+            enquiries = [e for e in enquiries if e.centre_id in enabled_insurance_ids]
+            policies = [p for p in policies if p.centre_id in enabled_insurance_ids]
         assignments = await self.repo.get_org_staff_assignments(org.id)
         staff_names = sorted(
             {current_user.name, *(a.user.name for a in assignments if a.user is not None)}
@@ -2272,8 +2338,10 @@ class OwnerService:
                 name=c.name,
                 district=c.district,
                 status=c.status,
+                insurance_enabled=c.insurance_enabled,
             )
             for c in self._visible_centres(ctx)
+            if c.insurance_enabled
         ]
 
         return InsuranceOverviewResponse(
@@ -2304,6 +2372,7 @@ class OwnerService:
         if centre is None:
             raise NotFoundException("Centre not found in your organisation.")
         self._ensure_centre_allowed(ctx, centre.id)
+        self._ensure_insurance_enabled(ctx, centre.id)
 
         existing = await self.repo.list_insurance_enquiries(org.id)
         next_code = f"ENQ-{len(existing) + 1:04d}"
@@ -2345,16 +2414,13 @@ class OwnerService:
         enquiry_id: uuid.UUID,
         payload: InsuranceEnquiryStatusRequest,
     ) -> InsuranceEnquiryResponse:
-        org = await self.repo.get_owned_organisation(current_user.id)
-        if org is None:
-            raise ForbiddenException(
-                message="No organisation is assigned to this account.",
-                error_code="NO_OWNED_ORGANISATION",
-            )
+        ctx = await self._get_org_context(current_user)
+        org = ctx.org
 
         enquiry = await self.repo.get_owned_enquiry(org.id, enquiry_id)
         if enquiry is None:
             raise NotFoundException("Insurance enquiry not found.")
+        self._ensure_insurance_enabled(ctx, enquiry.centre_id)
 
         changes: list[str] = []
         if payload.status is not None and payload.status != enquiry.status:
@@ -2396,15 +2462,12 @@ class OwnerService:
         enquiry_id: uuid.UUID,
         payload: InsuranceActivityCreateRequest,
     ) -> InsuranceEnquiryResponse:
-        org = await self.repo.get_owned_organisation(current_user.id)
-        if org is None:
-            raise ForbiddenException(
-                message="No organisation is assigned to this account.",
-                error_code="NO_OWNED_ORGANISATION",
-            )
+        ctx = await self._get_org_context(current_user)
+        org = ctx.org
         enquiry = await self.repo.get_owned_enquiry(org.id, enquiry_id)
         if enquiry is None:
             raise NotFoundException("Insurance enquiry not found.")
+        self._ensure_insurance_enabled(ctx, enquiry.centre_id)
 
         existing_acts = list(enquiry.activities) if isinstance(enquiry.activities, list) else []
         existing_acts.insert(
@@ -2431,15 +2494,12 @@ class OwnerService:
         enquiry_id: uuid.UUID,
         file: UploadFile,
     ) -> InsuranceEnquiryResponse:
-        org = await self.repo.get_owned_organisation(current_user.id)
-        if org is None:
-            raise ForbiddenException(
-                message="No organisation is assigned to this account.",
-                error_code="NO_OWNED_ORGANISATION",
-            )
+        ctx = await self._get_org_context(current_user)
+        org = ctx.org
         enquiry = await self.repo.get_owned_enquiry(org.id, enquiry_id)
         if enquiry is None:
             raise NotFoundException("Insurance enquiry not found.")
+        self._ensure_insurance_enabled(ctx, enquiry.centre_id)
 
         allowed = {
             "application/pdf": ".pdf",
@@ -2513,6 +2573,7 @@ class OwnerService:
         if centre is None:
             raise NotFoundException("Centre not found in your organisation.")
         self._ensure_centre_allowed(ctx, centre.id)
+        self._ensure_insurance_enabled(ctx, centre.id)
 
         policy = InsurancePolicy(
             organisation_id=org.id,
@@ -2541,15 +2602,12 @@ class OwnerService:
         policy_id: uuid.UUID,
         payload: InsurancePolicyUpdateRequest,
     ) -> InsurancePolicyResponse:
-        org = await self.repo.get_owned_organisation(current_user.id)
-        if org is None:
-            raise ForbiddenException(
-                message="No organisation is assigned to this account.",
-                error_code="NO_OWNED_ORGANISATION",
-            )
+        ctx = await self._get_org_context(current_user)
+        org = ctx.org
         policy = await self.repo.get_owned_policy(org.id, policy_id)
         if policy is None:
             raise NotFoundException("Insurance policy not found.")
+        self._ensure_insurance_enabled(ctx, policy.centre_id)
 
         if payload.insurer is not None:
             policy.insurer = payload.insurer.strip()
@@ -2581,15 +2639,12 @@ class OwnerService:
         policy_id: uuid.UUID,
         file: UploadFile,
     ) -> InsurancePolicyResponse:
-        org = await self.repo.get_owned_organisation(current_user.id)
-        if org is None:
-            raise ForbiddenException(
-                message="No organisation is assigned to this account.",
-                error_code="NO_OWNED_ORGANISATION",
-            )
+        ctx = await self._get_org_context(current_user)
+        org = ctx.org
         policy = await self.repo.get_owned_policy(org.id, policy_id)
         if policy is None:
             raise NotFoundException("Insurance policy not found.")
+        self._ensure_insurance_enabled(ctx, policy.centre_id)
 
         allowed = {
             "application/pdf": ".pdf",
