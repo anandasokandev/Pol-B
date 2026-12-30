@@ -1,5 +1,6 @@
 """Database repository for Organisation Owner queries."""
 
+import re
 import uuid
 from datetime import date, datetime, time, timedelta
 
@@ -98,11 +99,19 @@ class OwnerRepository:
         organisation_id: uuid.UUID,
         *,
         centre_id: uuid.UUID | None = None,
+        start_dt: datetime | None = None,
+        end_dt: datetime | None = None,
     ) -> dict:
         """Compute live PUC test KPIs and recent records for the owner's organisation."""
-        filters = [PucRecord.organisation_id == organisation_id]
+        base_filters = [PucRecord.organisation_id == organisation_id]
         if centre_id is not None:
-            filters.append(PucRecord.centre_id == centre_id)
+            base_filters.append(PucRecord.centre_id == centre_id)
+
+        filters = list(base_filters)
+        if start_dt is not None:
+            filters.append(PucRecord.tested_at >= start_dt)
+        if end_dt is not None:
+            filters.append(PucRecord.tested_at <= end_dt)
 
         tests_count = (
             await self.session.execute(select(func.count(PucRecord.id)).where(*filters))
@@ -177,10 +186,14 @@ class OwnerRepository:
         if status and status != "ALL":
             filters.append(PucRecord.status == status)
         if search and search.strip():
-            term = f"%{search.strip()}%"
+            raw = search.strip()
+            term = f"%{raw}%"
+            compact = re.sub(r"[^A-Z0-9]", "", raw.upper())
+            compact_term = f"%{compact}%" if compact else term
             filters.append(
                 or_(
                     PucRecord.rc_number.ilike(term),
+                    PucRecord.rc_number.ilike(compact_term),
                     PucRecord.customer_name.ilike(term),
                     PucRecord.customer_phone.ilike(term),
                     PucRecord.certificate_number.ilike(term),
@@ -489,11 +502,15 @@ class OwnerRepository:
         if payment_mode and payment_mode != "ALL":
             filters.append(BillRecord.payment_mode == payment_mode)
         if search and search.strip():
-            term = f"%{search.strip()}%"
+            raw = search.strip()
+            term = f"%{raw}%"
+            compact = re.sub(r"[^A-Z0-9]", "", raw.upper())
+            compact_term = f"%{compact}%" if compact else term
             filters.append(
                 or_(
                     BillRecord.bill_number.ilike(term),
                     BillRecord.rc_number.ilike(term),
+                    BillRecord.rc_number.ilike(compact_term),
                     BillRecord.customer_name.ilike(term),
                 )
             )
@@ -601,12 +618,16 @@ class OwnerRepository:
         if consent and consent != "ALL":
             filters.append(CustomerProfile.reminder_consent == consent)
         if search and search.strip():
-            term = f"%{search.strip()}%"
+            raw = search.strip()
+            term = f"%{raw}%"
+            compact = re.sub(r"[^A-Z0-9]", "", raw.upper())
+            compact_term = f"%{compact}%" if compact else term
             filters.append(
                 or_(
                     CustomerProfile.name.ilike(term),
                     CustomerProfile.phone.ilike(term),
                     CustomerProfile.linked_rc_numbers.ilike(term),
+                    CustomerProfile.linked_rc_numbers.ilike(compact_term),
                 )
             )
 
@@ -805,11 +826,14 @@ class OwnerRepository:
         if followup_status and followup_status != "ALL":
             filtered = [r for r in filtered if r.followup_status == followup_status]
         if search and search.strip():
-            term = search.strip().lower()
+            raw = search.strip()
+            term = raw.lower()
+            compact = re.sub(r"[^A-Z0-9]", "", raw.upper()).lower()
             filtered = [
                 r
                 for r in filtered
                 if term in r.rc_number.lower()
+                or (compact and compact in re.sub(r"[^A-Z0-9]", "", r.rc_number.upper()).lower())
                 or term in r.customer_name.lower()
                 or term in r.customer_phone.lower()
             ]

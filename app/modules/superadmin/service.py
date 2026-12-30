@@ -27,6 +27,7 @@ from app.modules.superadmin.schemas import (
     CentreStaffResponse,
     CentreSummaryResponse,
     CentreUpdateRequest,
+    ChangePlanRequest,
     ExtendSubscriptionRequest,
     OrganisationCreateRequest,
     OrganisationListResponse,
@@ -681,6 +682,23 @@ class SuperAdminService:
             raise NotFoundException("Plan not found.")
 
         now = utc_now()
+        active_existing = next(
+            (
+                s
+                for s in getattr(org, "subscriptions", [])
+                if s.status in ("Active", "Trial", "Expiring Soon") and s.expires_at >= now
+            ),
+            None,
+        )
+        if active_existing is not None:
+            raise BusinessRuleException(
+                f"Organisation already has an active {active_existing.status.lower()} "
+                f"subscription ({active_existing.code}) until "
+                f"{active_existing.expires_at.strftime('%d %b %Y')}. "
+                "Use Renew or Change Plan instead.",
+                error_code="ACTIVE_SUBSCRIPTION_EXISTS",
+            )
+
         sub = Subscription(
             code=_short_code("SUB"),
             organisation_id=org.id,
@@ -756,7 +774,12 @@ class SuperAdminService:
         sub = await self.repo.get_subscription(identifier)
         if sub is None:
             raise NotFoundException("Subscription not found.")
-        sub.expires_at = sub.expires_at + timedelta(days=payload.days)
+        base = max(sub.expires_at, utc_now())
+        sub.expires_at = base + timedelta(days=payload.days)
+        if sub.status == "Expired":
+            sub.status = "Active"
+            if sub.organisation is not None and sub.organisation.status == "Expired":
+                sub.organisation.status = "Active"
         self.session.add(
             SubscriptionEvent(
                 subscription_id=sub.id,
@@ -766,6 +789,155 @@ class SuperAdminService:
                 status="Completed",
             )
         )
+        await self.session.commit()
+        return await self.get_subscription(str(sub.id))
+
+    async def change_subscription_plan(
+        self, identifier: str, payload: ChangePlanRequest
+    ) -> SubscriptionDetailResponse:
+        sub = await self.repo.get_subscription(identifier)
+        if sub is None:
+            raise NotFoundException("Subscription not found.")
+        plan = await self.repo.get_plan(str(payload.plan_id))
+        if plan is None:
+            raise NotFoundException("Plan not found.")
+
+        centres_used = len(sub.organisation.centres) if sub.organisation else 0
+        new_centres_limit = (
+            (payload.purchased_centres or sub.purchased_centres or max(1, centres_used))
+            if plan.pricing_model == "Per-Centre"
+            else plan.max_centres
+        )
+        if centres_used > new_centres_limit:
+            raise BusinessRuleException(
+                f"Cannot switch to '{plan.name}': organisation currently has {centres_used} "
+                f"centres, which exceeds the plan limit of {new_centres_limit}.",
+                error_code="CENTRE_LIMIT_EXCEEDED",
+            )
+
+        now = utc_now()
+        old_plan = sub.plan
+        old_plan_name = old_plan.name if old_plan else "Previous Plan"
+        old_cycle = sub.billing_cycle
+        new_cycle = payload.billing_cycle or old_cycle
+
+        old_rate = float(
+            (old_plan.yearly_price if old_cycle == "Yearly" else old_plan.monthly_price) or 0
+        ) if old_plan else 0.0
+        old_mult = (
+            max(1, sub.purchased_centres or centres_used)
+            if old_plan and old_plan.pricing_model == "Per-Centre"
+            else 1
+        )
+        old_total = old_rate * old_mult
+
+        new_rate = float(
+            (plan.yearly_price if new_cycle == "Yearly" else plan.monthly_price) or 0
+        )
+        new_mult = (
+            max(1, payload.purchased_centres or sub.purchased_centres or centres_used)
+            if plan.pricing_model == "Per-Centre"
+            else 1
+        )
+        new_total = new_rate * new_mult
+
+        sub.plan_id = plan.id
+        if payload.billing_cycle is not None:
+            sub.billing_cycle = payload.billing_cycle
+        if plan.pricing_model == "Per-Centre":
+            if payload.purchased_centres is not None:
+                sub.purchased_centres = payload.purchased_centres
+        else:
+            sub.purchased_centres = None
+
+        old_days = 365 if old_cycle == "Yearly" else 30
+        new_days = 365 if new_cycle == "Yearly" else 30
+        old_daily_rate = old_total / old_days if old_days > 0 else 0.0
+        new_daily_rate = new_total / new_days if new_days > 0 else 0.0
+
+        event_note = f"Plan changed from {old_plan_name} to {plan.name}"
+        refund_amount: int | None = None
+        remaining_days = (
+            max(0, (sub.expires_at.date() - now.date()).days) if sub.expires_at > now else 0
+        )
+        remaining_credit = old_total * (remaining_days / old_days) if old_days > 0 else 0.0
+
+        if (
+            old_cycle == "Yearly"
+            and new_cycle == "Monthly"
+            and new_total > 0
+            and sub.expires_at > now
+        ):
+            if payload.refund_difference:
+                sub.expires_at = now + timedelta(days=30)
+                refund_amount = max(0, round(remaining_credit - new_total))
+                event_note = (
+                    f"Switched from {old_plan_name} (Yearly) to {plan.name} (Monthly, 30 days; "
+                    f"refund ₹{refund_amount})"
+                )
+            else:
+                converted_days = max(30, round(remaining_credit / new_daily_rate))
+                sub.expires_at = now + timedelta(days=converted_days)
+                event_note = (
+                    f"Switched from {old_plan_name} (Yearly) to {plan.name} (Monthly; "
+                    f"validity set to {converted_days} days from remaining credit)"
+                )
+        elif old_cycle == "Monthly" and new_cycle == "Yearly" and sub.expires_at > now:
+            sub.expires_at = now + timedelta(days=365)
+            event_note = (
+                f"Switched from {old_plan_name} (Monthly) to {plan.name} (Yearly, 365 days)"
+            )
+        elif new_daily_rate < old_daily_rate and new_total > 0 and sub.expires_at > now:
+            if payload.refund_difference:
+                new_remaining_cost = new_total * (remaining_days / new_days)
+                refund_amount = max(0, round(remaining_credit - new_remaining_cost))
+                event_note = (
+                    f"Plan downgraded from {old_plan_name} to {plan.name} "
+                    f"(refund ₹{refund_amount})"
+                )
+            else:
+                converted_days = max(remaining_days, round(remaining_credit / new_daily_rate))
+                sub.expires_at = now + timedelta(days=converted_days)
+                event_note = (
+                    f"Plan downgraded from {old_plan_name} to {plan.name} "
+                    f"(validity adjusted to {converted_days} days from remaining credit)"
+                )
+
+        self.session.add(
+            SubscriptionEvent(
+                subscription_id=sub.id,
+                event=event_note,
+                amount=None,
+                reference=sub.code,
+                status="Completed",
+            )
+        )
+        if refund_amount is not None and refund_amount > 0:
+            self.session.add(
+                SubscriptionEvent(
+                    subscription_id=sub.id,
+                    event="Refund issued (plan downgrade)",
+                    amount=Decimal(refund_amount),
+                    reference=f"REF-{sub.code}",
+                    status="Refunded",
+                )
+            )
+        if payload.payment_amount is not None and payload.payment_amount > 0:
+            sub.payment_status = "Verified"
+            ref = (
+                payload.payment_reference.strip()
+                if payload.payment_reference and payload.payment_reference.strip()
+                else sub.code
+            )
+            self.session.add(
+                SubscriptionEvent(
+                    subscription_id=sub.id,
+                    event="Payment verified (plan upgrade)",
+                    amount=Decimal(payload.payment_amount),
+                    reference=ref,
+                    status="Verified",
+                )
+            )
         await self.session.commit()
         return await self.get_subscription(str(sub.id))
 

@@ -78,7 +78,7 @@ def parse_puc_certificate_text(text: str) -> dict:
     """Parse structured PUC fields from extracted certificate text."""
     upper = text.upper()
 
-    # 1. RC Number (Indian registration plate e.g. KL 07 AB 1234 or KL07AB1234)
+    # 1. RC Number (Indian registration plate in compact KL07AB1234 format)
     rc_number: str | None = None
     rc_match = re.search(
         r"\b([A-Z]{2})\s*[-\s]?\s*(\d{1,2})\s*[-\s]?\s*([A-Z]{1,3})\s*[-\s]?\s*(\d{1,4})\b",
@@ -86,7 +86,7 @@ def parse_puc_certificate_text(text: str) -> dict:
     )
     if rc_match:
         p1, p2, p3, p4 = rc_match.groups()
-        rc_number = f"{p1} {p2.zfill(2)} {p3} {p4}"
+        rc_number = f"{p1}{p2.zfill(2)}{p3}{p4}"
 
     # 2. BS Norm
     bs_norm: str | None = None

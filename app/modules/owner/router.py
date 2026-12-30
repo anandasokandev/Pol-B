@@ -17,6 +17,8 @@ from app.modules.owner.schemas import (
     BillCreateRequest,
     BillListResponse,
     BillResponse,
+    BulkAssignRenewalsRequest,
+    BulkAssignRenewalsResponse,
     CustomerCreateRequest,
     CustomerListResponse,
     CustomerResponse,
@@ -72,11 +74,20 @@ router = APIRouter(prefix="/owner", tags=["Organisation Owner"])
 @router.get("/overview", response_model=SuccessResponse[OwnerOverviewResponse])
 async def get_owner_overview(
     centre_id: uuid.UUID | None = Query(default=None),
+    period: str = Query(default="this_month"),
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
     current_user: User = Depends(get_current_active_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> SuccessResponse[OwnerOverviewResponse]:
     """Retrieve live KPIs, centres, and recent PUC records for the owner's organisation."""
-    data = await OwnerService(session).get_overview(current_user, centre_id=centre_id)
+    data = await OwnerService(session).get_overview(
+        current_user,
+        centre_id=centre_id,
+        period=period,
+        date_from=date_from,
+        date_to=date_to,
+    )
     return SuccessResponse(message="Owner overview retrieved.", data=data)
 
 
@@ -270,6 +281,20 @@ async def upload_policy_document(
     """Upload a PDF/image policy document."""
     policy = await OwnerService(session).upload_policy_document(current_user, policy_id, file)
     return SuccessResponse(message="Policy document uploaded.", data=policy)
+
+
+@router.post(
+    "/insurance/renewals/bulk-assign",
+    response_model=SuccessResponse[BulkAssignRenewalsResponse],
+)
+async def bulk_assign_insurance_renewals(
+    payload: BulkAssignRenewalsRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[BulkAssignRenewalsResponse]:
+    """Bulk-assign or round-robin distribute expiring policies to staff."""
+    data = await OwnerService(session).bulk_assign_renewals(current_user, payload)
+    return SuccessResponse(message="Renewals assigned successfully.", data=data)
 
 
 @router.get("/uploads/policies/{filename}")

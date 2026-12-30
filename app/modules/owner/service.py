@@ -5,7 +5,7 @@ import math
 import secrets
 import uuid
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
@@ -39,6 +39,8 @@ from app.modules.owner.schemas import (
     BillCreateRequest,
     BillListResponse,
     BillResponse,
+    BulkAssignRenewalsRequest,
+    BulkAssignRenewalsResponse,
     CustomerCreateRequest,
     CustomerListResponse,
     CustomerResponse,
@@ -197,11 +199,45 @@ class OwnerService:
             notes=rec.notes,
         )
 
+    @staticmethod
+    def _resolve_overview_range(
+        period: str,
+        date_from: date | None,
+        date_to: date | None,
+    ) -> tuple[datetime | None, datetime | None]:
+        ist = timezone(timedelta(hours=5, minutes=30))
+        now_ist = utc_now().astimezone(ist)
+        today_start = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+        today_end = now_ist.replace(hour=23, minute=59, second=59, microsecond=999999)
+
+        if period == "today":
+            return today_start, today_end
+        if period == "this_week":
+            week_start = today_start - timedelta(days=today_start.weekday())
+            return week_start, today_end
+        if period == "this_month":
+            return today_start.replace(day=1), today_end
+        if period == "previous_month":
+            first_of_this = today_start.replace(day=1)
+            prev_end = first_of_this - timedelta(microseconds=1)
+            prev_start = prev_end.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            return prev_start, prev_end
+        if period == "this_year":
+            return today_start.replace(month=1, day=1), today_end
+        if period == "custom":
+            start_dt = datetime.combine(date_from, time.min, tzinfo=ist) if date_from else None
+            end_dt = datetime.combine(date_to, time.max, tzinfo=ist) if date_to else None
+            return start_dt, end_dt
+        return None, None
+
     async def get_overview(
         self,
         current_user: User,
         *,
         centre_id: uuid.UUID | None = None,
+        period: str = "this_month",
+        date_from: date | None = None,
+        date_to: date | None = None,
     ) -> OwnerOverviewResponse:
         ctx = await self._get_org_context(current_user)
         org = ctx.org
@@ -220,10 +256,20 @@ class OwnerService:
         ):
             effective_centre_id = next(iter(ctx.allowed_centre_ids))
 
-        stats = await self.repo.get_overview_stats(org.id, centre_id=effective_centre_id)
+        start_dt, end_dt = self._resolve_overview_range(period, date_from, date_to)
+        stats = await self.repo.get_overview_stats(
+            org.id,
+            centre_id=effective_centre_id,
+            start_dt=start_dt,
+            end_dt=end_dt,
+        )
         all_records = await self.repo.get_records_for_reports(
             org.id, centre_id=effective_centre_id
         )
+        if start_dt is not None:
+            all_records = [r for r in all_records if r.tested_at >= start_dt]
+        if end_dt is not None:
+            all_records = [r for r in all_records if r.tested_at <= end_dt]
         monthly_buckets: dict[str, dict[str, float]] = {}
         for r in all_records:
             m_label = r.tested_at.strftime("%b")
@@ -250,19 +296,19 @@ class OwnerService:
                 insurance_enabled=c.insurance_enabled,
             )
             for c in self._visible_centres(ctx)
-            if c.insurance_enabled
         ]
 
+        is_operator = ctx.role == "Operator"
         return OwnerOverviewResponse(
             organisation_id=org.id,
             organisation_name=org.name,
             centres=centres,
-            tests_count=stats["tests_count"],
-            pass_rate_pct=stats["pass_rate_pct"],
-            collections_total=stats["collections_total"],
-            renewals_due_count=stats["renewals_due_count"],
-            surplus_total=stats["surplus_total"],
-            activity_series=activity_series,
+            tests_count=0 if is_operator else stats["tests_count"],
+            pass_rate_pct=0.0 if is_operator else stats["pass_rate_pct"],
+            collections_total=0.0 if is_operator else stats["collections_total"],
+            renewals_due_count=0 if is_operator else stats["renewals_due_count"],
+            surplus_total=0.0 if is_operator else stats["surplus_total"],
+            activity_series=[] if is_operator else activity_series,
             recent_records=[self._map_record(r) for r in stats["recent"]],
         )
 
@@ -399,7 +445,6 @@ class OwnerService:
                 insurance_enabled=c.insurance_enabled,
             )
             for c in self._visible_centres(ctx)
-            if c.insurance_enabled
         ]
         total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
 
@@ -697,7 +742,6 @@ class OwnerService:
                 insurance_enabled=c.insurance_enabled,
             )
             for c in self._visible_centres(ctx)
-            if c.insurance_enabled
         ]
 
         return OwnerStaffListResponse(
@@ -915,7 +959,7 @@ class OwnerService:
         date_range: str | None = None,
         group_by: str = "Monthly",
     ) -> OwnerReportsResponse:
-        ctx = await self._get_org_context(current_user)
+        ctx = await self._get_org_context(current_user, allowed_roles=("Owner", "Manager"))
         org = ctx.org
 
         if centre_id is not None:
@@ -1384,7 +1428,6 @@ class OwnerService:
                 insurance_enabled=c.insurance_enabled,
             )
             for c in self._visible_centres(ctx)
-            if c.insurance_enabled
         ]
         total = res["total"]
         total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
@@ -1567,7 +1610,6 @@ class OwnerService:
                 insurance_enabled=c.insurance_enabled,
             )
             for c in self._visible_centres(ctx)
-            if c.insurance_enabled
         ]
         total = res["total"]
         total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
@@ -1707,7 +1749,6 @@ class OwnerService:
                 insurance_enabled=c.insurance_enabled,
             )
             for c in self._visible_centres(ctx)
-            if c.insurance_enabled
         ]
         total = res["total"]
         total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
@@ -1724,6 +1765,8 @@ class OwnerService:
                     vehicle_type=r.vehicle_type,
                     expiry_date=r.valid_until,
                     followup_status=r.followup_status,
+                    notes=r.notes,
+                    next_followup_at=r.next_followup_at,
                 )
                 for r in res["rows"]
             ],
@@ -1756,7 +1799,12 @@ class OwnerService:
         if record is None:
             raise NotFoundException("PUC record not found.")
 
-        record.followup_status = payload.followup_status
+        if payload.followup_status is not None:
+            record.followup_status = payload.followup_status
+        if payload.notes is not None:
+            record.notes = payload.notes.strip() or None
+        if payload.next_followup_at is not None:
+            record.next_followup_at = payload.next_followup_at
         await self.session.commit()
         await self.session.refresh(record)
         return RenewalItemResponse(
@@ -1769,6 +1817,8 @@ class OwnerService:
             vehicle_type=record.vehicle_type,
             expiry_date=record.valid_until,
             followup_status=record.followup_status,
+            notes=record.notes,
+            next_followup_at=record.next_followup_at,
         )
 
     async def get_subscription_status(
@@ -1895,7 +1945,6 @@ class OwnerService:
                 insurance_enabled=c.insurance_enabled,
             )
             for c in self._visible_centres(ctx)
-            if c.insurance_enabled
         ]
 
         return OwnerSettingsBundleResponse(
@@ -2274,10 +2323,34 @@ class OwnerService:
         if centre_id is None:
             enquiries = [e for e in enquiries if e.centre_id in enabled_insurance_ids]
             policies = [p for p in policies if p.centre_id in enabled_insurance_ids]
-        assignments = await self.repo.get_org_staff_assignments(org.id)
-        staff_names = sorted(
-            {current_user.name, *(a.user.name for a in assignments if a.user is not None)}
-        )
+
+        if ctx.role == "Operator":
+            target_name = current_user.name.strip().lower()
+
+            def _is_operator_enquiry(enq: InsuranceEnquiry) -> bool:
+                if enq.assigned_to and enq.assigned_to.strip().lower() == target_name:
+                    return True
+                raw_acts = enq.activities if isinstance(enq.activities, list) else []
+                return any(
+                    isinstance(act, dict)
+                    and str(act.get("message", "")).startswith("Enquiry created")
+                    and str(act.get("actor", "")).strip().lower() == target_name
+                    for act in raw_acts
+                )
+
+            enquiries = [e for e in enquiries if _is_operator_enquiry(e)]
+            assigned_rcs = {
+                e.rc_number.upper()
+                for e in enquiries
+                if e.assigned_to and e.assigned_to.strip().lower() == target_name
+            }
+            policies = [p for p in policies if p.rc_number.upper() in assigned_rcs]
+            staff_names = [current_user.name]
+        else:
+            assignments = await self.repo.get_org_staff_assignments(org.id)
+            staff_names = sorted(
+                {current_user.name, *(a.user.name for a in assignments if a.user is not None)}
+            )
 
         cust_bundle = await self.repo.list_customers(org.id, page=1, page_size=500)
         linked_phones = {c.phone for c in cust_bundle["rows"]}
@@ -2396,7 +2469,11 @@ class OwnerService:
             source=payload.source,
             vehicle_type=payload.vehicle_type,
             fuel_type=payload.fuel_type,
-            assigned_to=payload.assigned_to.strip() if payload.assigned_to else None,
+            assigned_to=(
+                payload.assigned_to.strip()
+                if payload.assigned_to
+                else (current_user.name if ctx.role == "Operator" else None)
+            ),
             followup_at=payload.followup_at or now,
             status="New",
             notes=payload.notes.strip() if payload.notes else None,
@@ -2678,6 +2755,80 @@ class OwnerService:
         await self.session.commit()
         await self.session.refresh(policy)
         return self._map_policy(policy)
+
+    async def bulk_assign_renewals(
+        self,
+        current_user: User,
+        payload: BulkAssignRenewalsRequest,
+    ) -> BulkAssignRenewalsResponse:
+        """Assign or round-robin distribute expiring policies to staff members."""
+        ctx = await self._get_org_context(current_user, allowed_roles=("Owner", "Manager"))
+        org = ctx.org
+        targets = [s.strip() for s in payload.staff_names if s and s.strip()]
+        if not targets and payload.assigned_to and payload.assigned_to.strip():
+            targets = [payload.assigned_to.strip()]
+        if not targets:
+            raise BusinessRuleException(
+                message="Select at least one staff member to assign renewals.",
+                error_code="STAFF_REQUIRED",
+            )
+
+        existing_enquiries = await self.repo.list_insurance_enquiries(org.id)
+        open_by_rc: dict[str, InsuranceEnquiry] = {}
+        for enq in existing_enquiries:
+            if enq.status not in {"Converted", "Closed", "Lost"}:
+                open_by_rc[enq.rc_number.upper()] = enq
+
+        now = utc_now()
+        assigned_count = 0
+        for idx, policy_id in enumerate(payload.policy_ids):
+            policy = await self.repo.get_owned_policy(org.id, policy_id)
+            if policy is None:
+                continue
+            self._ensure_centre_allowed(ctx, policy.centre_id)
+            self._ensure_insurance_enabled(ctx, policy.centre_id)
+
+            staff_name = targets[idx % len(targets)]
+            rc_key = policy.rc_number.upper()
+            enq = open_by_rc.get(rc_key)
+            activity = {
+                "id": uuid.uuid4().hex[:12],
+                "kind": "note",
+                "actor": current_user.name,
+                "message": f"Assigned renewal to {staff_name}",
+                "created_at": now.isoformat(),
+            }
+            if enq is not None:
+                enq.assigned_to = staff_name
+                acts = list(enq.activities) if isinstance(enq.activities, list) else []
+                acts.insert(0, activity)
+                enq.activities = acts
+            else:
+                new_enq = InsuranceEnquiry(
+                    organisation_id=org.id,
+                    centre_id=policy.centre_id,
+                    code=f"ENQ-{len(existing_enquiries) + assigned_count + 1001}",
+                    customer_name=policy.customer_name,
+                    customer_phone=policy.customer_phone,
+                    rc_number=rc_key,
+                    enquiry_type="Renewal",
+                    source="Policy Renewal",
+                    assigned_to=staff_name,
+                    followup_at=datetime.combine(
+                        policy.expiry_date, datetime.min.time(), tzinfo=now.tzinfo
+                    )
+                    if policy.expiry_date
+                    else now + timedelta(days=1),
+                    status="New",
+                    notes=f"Renewal for {policy.insurer} ({policy.policy_number or 'Policy'})",
+                    activities=[activity],
+                )
+                self.session.add(new_enq)
+                open_by_rc[rc_key] = new_enq
+            assigned_count += 1
+
+        await self.session.commit()
+        return BulkAssignRenewalsResponse(assigned_count=assigned_count)
 
     async def extract_policy_ocr(self, file: UploadFile) -> PolicyOcrExtractResponse:
         """Extract motor insurance policy fields from an uploaded PDF or image."""

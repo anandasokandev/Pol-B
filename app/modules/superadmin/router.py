@@ -14,6 +14,7 @@ from app.modules.superadmin.schemas import (
     CentreListResponse,
     CentreSummaryResponse,
     CentreUpdateRequest,
+    ChangePlanRequest,
     ExtendSubscriptionRequest,
     OrganisationCreateRequest,
     OrganisationListResponse,
@@ -383,6 +384,20 @@ async def extend_subscription(
     """Extend a subscription or trial validity."""
     sub = await SuperAdminService(session).extend_subscription(identifier, payload)
     return SuccessResponse(message="Subscription validity extended.", data=sub)
+
+
+@router.post(
+    "/subscriptions/{identifier}/change-plan",
+    response_model=SuccessResponse[SubscriptionDetailResponse],
+)
+async def change_subscription_plan(
+    identifier: str,
+    payload: ChangePlanRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[SubscriptionDetailResponse]:
+    """Change the plan or billing cycle on an existing subscription."""
+    sub = await SuperAdminService(session).change_subscription_plan(identifier, payload)
+    return SuccessResponse(message="Subscription plan updated.", data=sub)
 
 
 @router.post(

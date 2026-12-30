@@ -53,6 +53,9 @@ class PucRecord(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     followup_status: Mapped[str] = mapped_column(
         String(20), default="Pending", index=True, nullable=False
     )
+    next_followup_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
     notes: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     organisation: Mapped["Organisation"] = relationship()

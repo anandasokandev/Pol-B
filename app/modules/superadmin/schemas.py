@@ -318,6 +318,17 @@ class ExtendSubscriptionRequest(BaseModel):
     days: int = Field(ge=1, le=365)
 
 
+class ChangePlanRequest(BaseModel):
+    """Change the plan or billing cycle on an existing subscription."""
+
+    plan_id: uuid.UUID
+    billing_cycle: str | None = Field(default=None, pattern=r"^(Monthly|Yearly)$")
+    purchased_centres: int | None = Field(default=None, ge=1)
+    payment_amount: Decimal | None = Field(default=None, ge=0)
+    payment_reference: str | None = Field(default=None, max_length=100)
+    refund_difference: bool = False
+
+
 class GrowthPoint(BaseModel):
     """Monthly growth & MRR data point."""
 

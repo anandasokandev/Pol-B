@@ -1,11 +1,26 @@
 """Pydantic schemas for Organisation Owner overview and PUC record entry."""
 
+import re
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
+
+
+def normalize_rc_number(value: str) -> str:
+    """Normalize a vehicle RC number to compact uppercase format (e.g. KL07AB1234)."""
+    return re.sub(r"[^A-Z0-9]", "", value.upper())
+
+
+def normalize_linked_rcs(value: str | None) -> str | None:
+    """Normalize comma-separated RC numbers to compact uppercase format."""
+    if value is None:
+        return None
+    parts = [normalize_rc_number(p) for p in value.split(",")]
+    cleaned = [p for p in parts if p]
+    return ", ".join(cleaned) if cleaned else None
 
 
 class OwnerCentreOption(BaseModel):
@@ -63,11 +78,18 @@ class PucRecordCreateRequest(BaseModel):
     valid_until: datetime | None = None
     notes: str | None = Field(default=None, max_length=255)
 
-    @field_validator("customer_name", "rc_number", mode="before")
+    @field_validator("customer_name", mode="before")
     @classmethod
     def _strip_required_text(cls, value: object) -> object:
         if isinstance(value, str):
             return value.strip()
+        return value
+
+    @field_validator("rc_number", mode="before")
+    @classmethod
+    def _normalize_rc(cls, value: object) -> object:
+        if isinstance(value, str):
+            return normalize_rc_number(value)
         return value
 
 
@@ -366,6 +388,13 @@ class BillCreateRequest(BaseModel):
     paid_amount: Decimal = Field(default=Decimal("0.00"), ge=0)
     notes: str | None = Field(default=None, max_length=255)
 
+    @field_validator("rc_number", mode="before")
+    @classmethod
+    def _normalize_rc(cls, value: object) -> object:
+        if isinstance(value, str):
+            return normalize_rc_number(value)
+        return value
+
 
 class BillCollectRequest(BaseModel):
     """Collect payment towards an existing bill."""
@@ -418,6 +447,13 @@ class CustomerCreateRequest(BaseModel):
     linked_rc_numbers: str | None = Field(default=None, max_length=255)
     notes: str | None = Field(default=None, max_length=255)
 
+    @field_validator("linked_rc_numbers", mode="before")
+    @classmethod
+    def _normalize_rcs(cls, value: object) -> object:
+        if isinstance(value, str):
+            return normalize_linked_rcs(value)
+        return value
+
 
 class CustomerUpdateRequest(BaseModel):
     """Update customer profile, vehicles, or reminder consent."""
@@ -430,6 +466,13 @@ class CustomerUpdateRequest(BaseModel):
     reminder_consent: str = Field(default="Not set", pattern="^(Opted in|Not set|Opted out)$")
     linked_rc_numbers: str | None = Field(default=None, max_length=255)
     notes: str | None = Field(default=None, max_length=255)
+
+    @field_validator("linked_rc_numbers", mode="before")
+    @classmethod
+    def _normalize_rcs(cls, value: object) -> object:
+        if isinstance(value, str):
+            return normalize_linked_rcs(value)
+        return value
 
 
 class RenewalItemResponse(BaseModel):
@@ -444,6 +487,8 @@ class RenewalItemResponse(BaseModel):
     vehicle_type: str
     expiry_date: datetime | None = None
     followup_status: str
+    notes: str | None = None
+    next_followup_at: datetime | None = None
 
 
 class RenewalListResponse(BaseModel):
@@ -465,7 +510,11 @@ class RenewalListResponse(BaseModel):
 class RenewalFollowupUpdateRequest(BaseModel):
     """Update follow-up status for a PUC renewal record."""
 
-    followup_status: str = Field(pattern="^(Pending|Contacted|No response|Renewed)$")
+    followup_status: str | None = Field(
+        default=None, pattern="^(Pending|Contacted|No response|Renewed)$"
+    )
+    notes: str | None = Field(default=None, max_length=255)
+    next_followup_at: datetime | None = None
 
 
 class OwnerSettingSectionResponse(BaseModel):
@@ -710,6 +759,13 @@ class InsuranceEnquiryCreateRequest(BaseModel):
     followup_at: datetime | None = None
     notes: str | None = Field(default=None, max_length=255)
 
+    @field_validator("rc_number", mode="before")
+    @classmethod
+    def _normalize_rc(cls, value: object) -> object:
+        if isinstance(value, str):
+            return normalize_rc_number(value)
+        return value
+
 
 class InsuranceEnquiryStatusRequest(BaseModel):
     """Update status, staff assignment, or follow-up date of an insurance enquiry."""
@@ -747,6 +803,13 @@ class InsurancePolicyCreateRequest(BaseModel):
     tp_expiry_date: date | None = None
     notes: str | None = Field(default=None, max_length=255)
 
+    @field_validator("rc_number", mode="before")
+    @classmethod
+    def _normalize_rc(cls, value: object) -> object:
+        if isinstance(value, str):
+            return normalize_rc_number(value)
+        return value
+
 
 class InsurancePolicyUpdateRequest(BaseModel):
     """Update an existing motor insurance policy."""
@@ -760,6 +823,20 @@ class InsurancePolicyUpdateRequest(BaseModel):
     tp_expiry_date: date | None = None
     status: str | None = Field(default=None, pattern="^(Active|Cancelled)$")
     notes: str | None = Field(default=None, max_length=255)
+
+
+class BulkAssignRenewalsRequest(BaseModel):
+    """Bulk-assign expiring insurance policies to one or multiple staff members."""
+
+    policy_ids: list[uuid.UUID] = Field(min_length=1, max_length=500)
+    assigned_to: str | None = Field(default=None, max_length=100)
+    staff_names: list[str] = Field(default_factory=list)
+
+
+class BulkAssignRenewalsResponse(BaseModel):
+    """Result of bulk renewal assignment."""
+
+    assigned_count: int
 
 
 class PolicyOcrExtractResponse(BaseModel):
