@@ -63,6 +63,7 @@ class PucRecordResponse(BaseModel):
     tested_at: datetime
     valid_until: datetime | None = None
     notes: str | None = None
+    created_by_name: str | None = None
 
 
 class PucRecordCreateRequest(BaseModel):

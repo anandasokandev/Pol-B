@@ -52,6 +52,15 @@ class PucRecord(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     online_amount: Mapped[Decimal] = mapped_column(
         Numeric(10, 2), default=Decimal("0.00"), server_default="0.00", nullable=False
     )
+    payment_mode: Mapped[str] = mapped_column(
+        String(20), default="Cash", server_default="Cash", nullable=False
+    )
+    cash_amount: Mapped[Decimal] = mapped_column(
+        Numeric(10, 2), default=Decimal("0.00"), server_default="0.00", nullable=False
+    )
+    online_amount: Mapped[Decimal] = mapped_column(
+        Numeric(10, 2), default=Decimal("0.00"), server_default="0.00", nullable=False
+    )
     status: Mapped[str] = mapped_column(String(20), default="Passed", index=True, nullable=False)
     tested_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
@@ -66,6 +75,13 @@ class PucRecord(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         DateTime(timezone=True), nullable=True, index=True
     )
     notes: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    created_by_name: Mapped[str | None] = mapped_column(String(150), nullable=True)
 
     organisation: Mapped["Organisation"] = relationship()
     centre: Mapped["Centre"] = relationship()

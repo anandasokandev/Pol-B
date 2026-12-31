@@ -200,6 +200,7 @@ class OwnerService:
             tested_at=rec.tested_at,
             valid_until=rec.valid_until,
             notes=rec.notes,
+            created_by_name=rec.created_by_name,
         )
 
     @staticmethod
@@ -375,6 +376,10 @@ class OwnerService:
             tested_at=now,
             valid_until=valid_until,
             notes=payload.notes.strip() if payload.notes else None,
+            created_by_user_id=current_user.id,
+            created_by_name=(
+                f"{current_user.name} ({ctx.role})" if ctx.role else current_user.name
+            ),
         )
         self.session.add(record)
         centre.puc_records_count = (centre.puc_records_count or 0) + 1
