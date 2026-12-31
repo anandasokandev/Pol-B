@@ -56,6 +56,9 @@ class PucRecordResponse(BaseModel):
     fuel_type: str | None = None
     certificate_number: str | None = None
     test_fee: float
+    payment_mode: str = "Cash"
+    cash_amount: float = 0.0
+    online_amount: float = 0.0
     status: str
     tested_at: datetime
     valid_until: datetime | None = None
@@ -74,6 +77,9 @@ class PucRecordCreateRequest(BaseModel):
     fuel_type: str | None = Field(default=None, max_length=30)
     certificate_number: str | None = Field(default=None, max_length=60)
     test_fee: Decimal = Field(default=Decimal("0.00"), ge=0)
+    payment_mode: Literal["Cash", "UPI", "Card", "Split"] = Field(default="Cash")
+    cash_amount: Decimal = Field(default=Decimal("0.00"), ge=0)
+    online_amount: Decimal = Field(default=Decimal("0.00"), ge=0)
     status: Literal["Passed", "Failed"] = Field(default="Passed")
     valid_until: datetime | None = None
     notes: str | None = Field(default=None, max_length=255)

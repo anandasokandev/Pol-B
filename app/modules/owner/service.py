@@ -340,6 +340,20 @@ class OwnerService:
         now = utc_now()
         valid_until = payload.valid_until or (now + timedelta(days=180))
 
+        if payload.payment_mode == "Cash":
+            cash_amount = payload.test_fee
+            online_amount = Decimal("0.00")
+        elif payload.payment_mode in ("UPI", "Card"):
+            cash_amount = Decimal("0.00")
+            online_amount = payload.test_fee
+        else:
+            cash_amount = payload.cash_amount
+            online_amount = payload.online_amount
+            if cash_amount + online_amount != payload.test_fee:
+                raise BusinessRuleException(
+                    "For Split payment, Cash + Online amount must equal Test Fee."
+                )
+
         record = PucRecord(
             organisation_id=org.id,
             centre_id=centre.id,
@@ -351,6 +365,9 @@ class OwnerService:
             fuel_type=payload.fuel_type.strip() if payload.fuel_type else None,
             certificate_number=cert_number,
             test_fee=payload.test_fee,
+            payment_mode=payload.payment_mode,
+            cash_amount=cash_amount,
+            online_amount=online_amount,
             status=payload.status,
             tested_at=now,
             valid_until=valid_until,

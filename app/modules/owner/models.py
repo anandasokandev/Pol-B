@@ -43,6 +43,15 @@ class PucRecord(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     test_fee: Mapped[Decimal] = mapped_column(
         Numeric(10, 2), default=Decimal("0.00"), nullable=False
     )
+    payment_mode: Mapped[str] = mapped_column(
+        String(20), default="Cash", server_default="Cash", nullable=False
+    )
+    cash_amount: Mapped[Decimal] = mapped_column(
+        Numeric(10, 2), default=Decimal("0.00"), server_default="0.00", nullable=False
+    )
+    online_amount: Mapped[Decimal] = mapped_column(
+        Numeric(10, 2), default=Decimal("0.00"), server_default="0.00", nullable=False
+    )
     status: Mapped[str] = mapped_column(String(20), default="Passed", index=True, nullable=False)
     tested_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
