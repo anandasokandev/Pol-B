@@ -1258,7 +1258,6 @@ class OwnerService:
         if centre is None:
             raise NotFoundException("Centre not found in your organisation.")
         self._ensure_centre_allowed(ctx, centre.id)
-        self._ensure_insurance_enabled(ctx, centre.id)
 
         tx = FinanceTransaction(
             organisation_id=org.id,
@@ -1316,7 +1315,6 @@ class OwnerService:
         if centre is None:
             raise NotFoundException("Centre not found in your organisation.")
         self._ensure_centre_allowed(ctx, centre.id)
-        self._ensure_insurance_enabled(ctx, centre.id)
 
         totals = await self.repo.get_day_cash_totals(org.id, centre.id, payload.closing_date)
         cash_col = Decimal(str(totals["cash_collections"]))

@@ -27,6 +27,7 @@ async def _seed_org(
     phone: str,
     with_subscription: bool = False,
     max_centres: int = 5,
+    insurance_enabled: bool = False,
 ) -> tuple[User, Organisation, Centre]:
     owner = User(
         name="QA Owner",
@@ -58,6 +59,7 @@ async def _seed_org(
         address="Main Road, Thodupuzha",
         phone="9800000099",
         status="Active",
+        insurance_enabled=insurance_enabled,
         puc_records_count=0,
     )
     db_session.add(centre)
@@ -570,7 +572,7 @@ async def test_insurance_positive_and_negative_cases(
     db_session: AsyncSession,
 ) -> None:
     """Insurance: Enquiries, activities, policies, validations (422), cross-org (404)."""
-    owner, _, c1 = await _seed_org(db_session, phone="9830000013")
+    owner, _, c1 = await _seed_org(db_session, phone="9830000013", insurance_enabled=True)
     owner2, _, c2 = await _seed_org(db_session, phone="9830000014")
     h1 = {"Authorization": f"Bearer {await _login_token(client, owner.phone, 'OwnerPass123!')}"}
     h2 = {"Authorization": f"Bearer {await _login_token(client, owner2.phone, 'OwnerPass123!')}"}

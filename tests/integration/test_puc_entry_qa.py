@@ -99,7 +99,7 @@ async def test_tc_puc_001_create_full_valid_entry(
     assert resp.status_code == 201
     data = resp.json()["data"]
     assert data["customer_name"] == "Ajay Menon"
-    assert data["rc_number"] == "KL 07 AB 1234"
+    assert data["rc_number"] == "KL07AB1234"
     assert data["certificate_number"] == "KL07-2026-0001"
     assert data["test_fee"] == 150.0
     assert data["status"] == "Passed"

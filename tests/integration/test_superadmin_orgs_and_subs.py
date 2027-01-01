@@ -9,7 +9,7 @@ from app.modules.users.models import User
 async def _login_headers(client: AsyncClient, phone: str, password: str) -> dict[str, str]:
     res = await client.post("/api/v1/auth/login", json={"phone": phone, "password": password})
     assert res.status_code == 200, res.text
-    token = res.json()["data"]["access_token"]
+    token = res.json()["data"]["tokens"]["access_token"]
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -208,4 +208,4 @@ async def test_per_centre_upfront_billing_enforces_purchased_centres_and_scales_
         },
     )
     assert c3_res.status_code in (400, 422), c3_res.text
-    assert c3_res.json()["error_code"] == "CENTRE_LIMIT_REACHED"
+    assert c3_res.json()["error"]["code"] == "CENTRE_LIMIT_REACHED"

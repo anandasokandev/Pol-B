@@ -67,6 +67,7 @@ async def _seed_rbac_org(
         address="Road 1",
         phone="9800000201",
         status="Active",
+        insurance_enabled=True,
         puc_records_count=0,
     )
     c2 = Centre(
@@ -104,14 +105,17 @@ async def test_rbac_auth_me_and_login_roles(
     o_tok, o_user = await _login(client, owner.phone, "OwnerPass123!")
     assert o_user["desk_role"] == "Owner"
     assert set(o_user["assigned_centre_ids"]) == {str(c1.id), str(c2.id)}
+    assert o_user["can_renew_insurance"] is True
 
     m_tok, m_user = await _login(client, manager.phone, "ManagerPass123!")
     assert m_user["desk_role"] == "Manager"
     assert m_user["assigned_centre_ids"] == [str(c1.id)]
+    assert m_user["can_renew_insurance"] is True
 
     op_tok, op_user = await _login(client, operator.phone, "OperatorPass123!")
     assert op_user["desk_role"] == "Operator"
     assert op_user["assigned_centre_ids"] == [str(c1.id)]
+    assert op_user["can_renew_insurance"] is False
 
     me_op = await client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {op_tok}"})
     assert me_op.status_code == 200
@@ -186,11 +190,11 @@ async def test_rbac_finance_reports_and_insurance(
         "Authorization": f"Bearer {(await _login(client, operator.phone, 'OperatorPass123!'))[0]}"
     }
 
-    # Finance -> Operator 403; Reports -> Operator 200 (c1) / 403 (c2); Manager 200 (c1) / 403 (c2)
+    # Finance and reports are restricted to Manager/Owner; Manager is scoped to c1.
     assert (await client.get("/api/v1/owner/finance", headers=h_op)).status_code == 403
     assert (
         await client.get(f"/api/v1/owner/reports?centre_id={c1.id}", headers=h_op)
-    ).status_code == 200
+    ).status_code == 403
     assert (
         await client.get(f"/api/v1/owner/reports?centre_id={c2.id}", headers=h_op)
     ).status_code == 403
@@ -205,7 +209,7 @@ async def test_rbac_finance_reports_and_insurance(
         await client.get(f"/api/v1/owner/reports?centre_id={c2.id}", headers=h_mgr)
     ).status_code == 403
 
-    # Insurance -> Operator allowed in c1 (201), blocked in c2 (403)
+    # Insurance policy issuance requires can_renew_insurance; the default Operator is denied.
     assert (
         await client.post(
             "/api/v1/owner/insurance/policies",
@@ -220,7 +224,7 @@ async def test_rbac_finance_reports_and_insurance(
                 "expiry_date": "2027-01-01",
             },
         )
-    ).status_code == 201
+    ).status_code == 403
     assert (
         await client.post(
             "/api/v1/owner/insurance/policies",
