@@ -821,9 +821,11 @@ class SuperAdminService:
         old_cycle = sub.billing_cycle
         new_cycle = payload.billing_cycle or old_cycle
 
-        old_rate = float(
-            (old_plan.yearly_price if old_cycle == "Yearly" else old_plan.monthly_price) or 0
-        ) if old_plan else 0.0
+        old_rate = (
+            float((old_plan.yearly_price if old_cycle == "Yearly" else old_plan.monthly_price) or 0)
+            if old_plan
+            else 0.0
+        )
         old_mult = (
             max(1, sub.purchased_centres or centres_used)
             if old_plan and old_plan.pricing_model == "Per-Centre"
@@ -831,9 +833,7 @@ class SuperAdminService:
         )
         old_total = old_rate * old_mult
 
-        new_rate = float(
-            (plan.yearly_price if new_cycle == "Yearly" else plan.monthly_price) or 0
-        )
+        new_rate = float((plan.yearly_price if new_cycle == "Yearly" else plan.monthly_price) or 0)
         new_mult = (
             max(1, payload.purchased_centres or sub.purchased_centres or centres_used)
             if plan.pricing_model == "Per-Centre"
@@ -892,8 +892,7 @@ class SuperAdminService:
                 new_remaining_cost = new_total * (remaining_days / new_days)
                 refund_amount = max(0, round(remaining_credit - new_remaining_cost))
                 event_note = (
-                    f"Plan downgraded from {old_plan_name} to {plan.name} "
-                    f"(refund ₹{refund_amount})"
+                    f"Plan downgraded from {old_plan_name} to {plan.name} (refund ₹{refund_amount})"
                 )
             else:
                 converted_days = max(remaining_days, round(remaining_credit / new_daily_rate))

@@ -53,9 +53,7 @@ class OwnerRepository:
         )
         return (await self.session.execute(staff_stmt)).scalar_one_or_none()
 
-    async def get_desk_access_for_user(
-        self, user: User
-    ) -> tuple[str | None, list[uuid.UUID]]:
+    async def get_desk_access_for_user(self, user: User) -> tuple[str | None, list[uuid.UUID]]:
         """Resolve (desk_role, assigned_centre_ids) for a non-superadmin user."""
         if user.is_superadmin:
             return None, []
@@ -70,19 +68,48 @@ class OwnerRepository:
             return "Owner", [c.id for c in org.centres]
 
         staff_rows = (
-            await self.session.execute(
-                select(CentreStaff).where(
-                    CentreStaff.user_id == user.id,
-                    CentreStaff.is_active.is_(True),
+            (
+                await self.session.execute(
+                    select(CentreStaff).where(
+                        CentreStaff.user_id == user.id,
+                        CentreStaff.is_active.is_(True),
+                    )
                 )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         if not staff_rows:
             return None, []
 
         roles = {row.role for row in staff_rows}
         desk_role = "Manager" if "Manager" in roles else "Operator"
         return desk_role, [row.centre_id for row in staff_rows]
+
+    async def get_staff_can_renew_insurance(self, user: User) -> bool:
+        """Return whether a staff user is permitted to renew/issue insurance policies."""
+        if user.is_superadmin:
+            return False
+        org_stmt = select(Organisation.id).where(Organisation.owner_user_id == user.id)
+        if (await self.session.execute(org_stmt)).scalar_one_or_none() is not None:
+            return True
+        staff_rows = (
+            (
+                await self.session.execute(
+                    select(CentreStaff).where(
+                        CentreStaff.user_id == user.id,
+                        CentreStaff.is_active.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not staff_rows:
+            return False
+        if any(row.role == "Manager" for row in staff_rows):
+            return True
+        return any(bool(row.can_renew_insurance) for row in staff_rows)
 
     async def get_owned_centre(
         self, organisation_id: uuid.UUID, centre_id: uuid.UUID

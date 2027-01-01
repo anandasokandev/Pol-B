@@ -22,6 +22,7 @@ from app.core.exceptions import (
     NotFoundException,
 )
 from app.core.security import hash_password
+from app.modules.owner.ai_assistant import answer_insurance_query
 from app.modules.owner.models import (
     BillRecord,
     CustomerProfile,
@@ -51,10 +52,15 @@ from app.modules.owner.schemas import (
     FinanceTransactionResponse,
     InsuranceActivityCreateRequest,
     InsuranceActivityItem,
+    InsuranceAiQueryRequest,
+    InsuranceAiQueryResponse,
+    InsuranceAlertItem,
     InsuranceConversionPoint,
+    InsuranceDailySummary,
     InsuranceEnquiryCreateRequest,
     InsuranceEnquiryResponse,
     InsuranceEnquiryStatusRequest,
+    InsuranceLostReasonPoint,
     InsuranceOverviewResponse,
     InsurancePolicyCreateRequest,
     InsurancePolicyResponse,
@@ -110,6 +116,7 @@ class OrgAccessContext:
     org: Organisation
     role: Literal["Owner", "Manager", "Operator"]
     allowed_centre_ids: set[uuid.UUID] | None
+    can_renew_insurance: bool = True
 
 
 class OwnerService:
@@ -143,10 +150,16 @@ class OwnerService:
                 error_code="INSUFFICIENT_ROLE_PERMISSION",
             )
         allowed_set = None if desk_role == "Owner" else set(assigned_ids)
+        can_renew_ins = (
+            True
+            if desk_role in ("Owner", "Manager")
+            else await self.repo.get_staff_can_renew_insurance(current_user)
+        )
         return OrgAccessContext(
             org=org,
             role=desk_role,  # type: ignore[arg-type]
             allowed_centre_ids=allowed_set,
+            can_renew_insurance=can_renew_ins,
         )
 
     def _ensure_centre_allowed(self, ctx: OrgAccessContext, centre_id: uuid.UUID) -> None:
@@ -263,9 +276,7 @@ class OwnerService:
             start_dt=start_dt,
             end_dt=end_dt,
         )
-        all_records = await self.repo.get_records_for_reports(
-            org.id, centre_id=effective_centre_id
-        )
+        all_records = await self.repo.get_records_for_reports(org.id, centre_id=effective_centre_id)
         if start_dt is not None:
             all_records = [r for r in all_records if r.tested_at >= start_dt]
         if end_dt is not None:
@@ -651,6 +662,7 @@ class OwnerService:
                 role="Owner",
                 assigned_centres=[],
                 all_centres=True,
+                can_renew_insurance=True,
                 status="Active" if owner_user.is_active else "Inactive",
                 last_active_at=owner_user.last_login_at,
             )
@@ -683,6 +695,8 @@ class OwnerService:
                     role=rows[0].role,
                     assigned_centres=centres_list,
                     all_centres=False,
+                    can_renew_insurance=rows[0].role == "Manager"
+                    or any(bool(r.can_renew_insurance) for r in rows),
                     status=status_label,
                     last_active_at=staff_user.last_login_at,
                 )
@@ -705,9 +719,7 @@ class OwnerService:
 
         assignments = await self.repo.get_org_staff_assignments(org.id)
         if ctx.allowed_centre_ids is not None:
-            assignments = [
-                a for a in assignments if a.centre_id in ctx.allowed_centre_ids
-            ]
+            assignments = [a for a in assignments if a.centre_id in ctx.allowed_centre_ids]
         all_members = self._build_staff_members(current_user, assignments)
         if ctx.role == "Manager":
             all_members = [m for m in all_members if m.role == "Operator"]
@@ -801,6 +813,7 @@ class OwnerService:
                     user_id=staff_user.id,
                     role=payload.role,
                     is_active=True,
+                    can_renew_insurance=payload.role == "Manager" or payload.can_renew_insurance,
                 )
             )
         await self.session.commit()
@@ -815,6 +828,7 @@ class OwnerService:
                 for cid in dict.fromkeys(payload.centre_ids)
             ],
             all_centres=False,
+            can_renew_insurance=payload.role == "Manager" or payload.can_renew_insurance,
             status="Invited" if payload.invite else "Active",
             last_active_at=None,
         )
@@ -885,6 +899,7 @@ class OwnerService:
                     user_id=staff_user.id,
                     role=payload.role,
                     is_active=current_active_flag,
+                    can_renew_insurance=payload.role == "Manager" or payload.can_renew_insurance,
                 )
             )
         await self.session.commit()
@@ -904,6 +919,7 @@ class OwnerService:
                 for cid in dict.fromkeys(payload.centre_ids)
             ],
             all_centres=False,
+            can_renew_insurance=payload.role == "Manager" or payload.can_renew_insurance,
             status=status_label,
             last_active_at=staff_user.last_login_at,
         )
@@ -1107,9 +1123,7 @@ class OwnerService:
         ):
             effective_centre_id = next(iter(ctx.allowed_centre_ids))
 
-        puc_records = await self.repo.get_records_for_reports(
-            org.id, centre_id=effective_centre_id
-        )
+        puc_records = await self.repo.get_records_for_reports(org.id, centre_id=effective_centre_id)
         manual_txs = await self.repo.list_finance_transactions(
             org.id, centre_id=effective_centre_id
         )
@@ -1875,9 +1889,7 @@ class OwnerService:
         monthly_price = float(plan.monthly_price or 0) if plan else 0.0
         yearly_price = float(plan.yearly_price or 0) if plan else 0.0
         multiplier = (
-            max(1, sub.purchased_centres or centres_count)
-            if pricing_model == "Per-Centre"
-            else 1
+            max(1, sub.purchased_centres or centres_count) if pricing_model == "Per-Centre" else 1
         )
 
         effective_status = "Expired" if is_expired else sub.status
@@ -2243,6 +2255,7 @@ class OwnerService:
             assigned_to=enq.assigned_to,
             followup_at=enq.followup_at,
             status=enq.status,
+            lost_reason=enq.lost_reason,
             is_overdue=is_overdue,
             notes=enq.notes,
             has_linked_customer=bool(linked_phones and enq.customer_phone in linked_phones),
@@ -2269,7 +2282,11 @@ class OwnerService:
         return "Active"
 
     def _map_policy(
-        self, pol: InsurancePolicy, centre_name: str | None = None
+        self,
+        pol: InsurancePolicy,
+        centre_name: str | None = None,
+        *,
+        hide_commission: bool = False,
     ) -> InsurancePolicyResponse:
         return InsurancePolicyResponse(
             id=pol.id,
@@ -2282,6 +2299,8 @@ class OwnerService:
             policy_number=pol.policy_number,
             policy_type=pol.policy_type,
             premium_amount=float(pol.premium_amount),
+            commission_pct=0.0 if hide_commission else float(pol.commission_pct),
+            commission_amount=0.0 if hide_commission else float(pol.commission_amount),
             expiry_date=pol.expiry_date,
             od_expiry_date=pol.od_expiry_date,
             tp_expiry_date=pol.tp_expiry_date,
@@ -2308,18 +2327,11 @@ class OwnerService:
         enabled_insurance_ids = self._ensure_insurance_enabled(ctx, centre_id)
 
         effective_centre_id = centre_id
-        if (
-            effective_centre_id is None
-            and len(enabled_insurance_ids) == 1
-        ):
+        if effective_centre_id is None and len(enabled_insurance_ids) == 1:
             effective_centre_id = next(iter(enabled_insurance_ids))
 
-        enquiries = await self.repo.list_insurance_enquiries(
-            org.id, centre_id=effective_centre_id
-        )
-        policies = await self.repo.list_insurance_policies(
-            org.id, centre_id=effective_centre_id
-        )
+        enquiries = await self.repo.list_insurance_enquiries(org.id, centre_id=effective_centre_id)
+        policies = await self.repo.list_insurance_policies(org.id, centre_id=effective_centre_id)
         if centre_id is None:
             enquiries = [e for e in enquiries if e.centre_id in enabled_insurance_ids]
             policies = [p for p in policies if p.centre_id in enabled_insurance_ids]
@@ -2339,12 +2351,13 @@ class OwnerService:
                 )
 
             enquiries = [e for e in enquiries if _is_operator_enquiry(e)]
-            assigned_rcs = {
-                e.rc_number.upper()
-                for e in enquiries
-                if e.assigned_to and e.assigned_to.strip().lower() == target_name
-            }
-            policies = [p for p in policies if p.rc_number.upper() in assigned_rcs]
+            if not ctx.can_renew_insurance:
+                assigned_rcs = {
+                    e.rc_number.upper()
+                    for e in enquiries
+                    if e.assigned_to and e.assigned_to.strip().lower() == target_name
+                }
+                policies = [p for p in policies if p.rc_number.upper() in assigned_rcs]
             staff_names = [current_user.name]
         else:
             assignments = await self.repo.get_org_staff_assignments(org.id)
@@ -2363,11 +2376,15 @@ class OwnerService:
         week_ago = now - timedelta(days=7)
         in_30_days = today_date + timedelta(days=30)
 
+        is_operator = ctx.role == "Operator"
         mapped_enquiries = [
             self._map_enquiry(e, linked_phones=linked_phones, linked_rcs=linked_rcs)
             for e in enquiries
         ]
-        mapped_policies = [self._map_policy(p) for p in policies]
+        mapped_policies = [
+            self._map_policy(p, hide_commission=is_operator and not ctx.can_renew_insurance)
+            for p in policies
+        ]
 
         open_statuses = {"New", "Contacted", "Quote Shared", "Follow-up", "Open"}
         open_enquiries = [e for e in mapped_enquiries if e.status in open_statuses]
@@ -2417,6 +2434,104 @@ class OwnerService:
             if c.insurance_enabled
         ]
 
+        total_commission_earned = 0.0
+        alerts: list[InsuranceAlertItem] = []
+        daily_summary: InsuranceDailySummary | None = None
+        lost_reason_breakdown: list[InsuranceLostReasonPoint] = []
+
+        if not is_operator:
+            total_commission_earned = round(sum(p.commission_amount for p in mapped_policies), 2)
+
+            # Overdue alerts per staff
+            overdue_by_staff: dict[str, int] = {}
+            for e in open_enquiries:
+                if e.is_overdue:
+                    key = e.assigned_to or "Unassigned"
+                    overdue_by_staff[key] = overdue_by_staff.get(key, 0) + 1
+            for sname, cnt in sorted(overdue_by_staff.items(), key=lambda x: -x[1])[:3]:
+                alerts.append(
+                    InsuranceAlertItem(
+                        id=f"overdue-{sname}",
+                        severity="critical",
+                        title=f"{cnt} overdue follow-up{'s' if cnt != 1 else ''} ({sname})",
+                        detail="Follow-up deadline passed without closure. Review or reassign.",
+                        target_tab="Enquiries",
+                        staff_name=None if sname == "Unassigned" else sname,
+                    )
+                )
+
+            # Unassigned policies expiring within 3 days
+            assigned_rcs = {
+                e.rc_number.upper()
+                for e in open_enquiries
+                if e.assigned_to and e.assigned_to.strip()
+            }
+            in_3_days = today_date + timedelta(days=3)
+            urgent_unassigned = sum(
+                1
+                for p in mapped_policies
+                if p.status in {"Active", "Expiring Soon", "OD Expired"}
+                and today_date <= p.expiry_date <= in_3_days
+                and p.rc_number.upper() not in assigned_rcs
+            )
+            if urgent_unassigned > 0:
+                alerts.append(
+                    InsuranceAlertItem(
+                        id="urgent-unassigned",
+                        severity="warning",
+                        title=f"{urgent_unassigned} policies expiring in 3 days unassigned",
+                        detail="Assign urgent renewals to staff so customers are called on time.",
+                        target_tab="Renewals",
+                    )
+                )
+
+            # Daily summary
+            today_str = today_date.isoformat()
+            calls_today = 0
+            whatsapp_today = 0
+            quotes_today = 0
+            for e in mapped_enquiries:
+                for act in e.activities:
+                    if str(act.created_at).startswith(today_str):
+                        if act.kind == "call":
+                            calls_today += 1
+                        elif act.kind == "whatsapp":
+                            whatsapp_today += 1
+                        elif act.kind == "quote":
+                            quotes_today += 1
+            converted_today = sum(
+                1
+                for e in enquiries
+                if e.status == "Converted" and e.updated_at.date() == today_date
+            )
+            new_today = sum(1 for e in enquiries if e.created_at.date() == today_date)
+            daily_summary = InsuranceDailySummary(
+                calls_today=calls_today,
+                whatsapp_today=whatsapp_today,
+                quotes_today=quotes_today,
+                converted_today=converted_today,
+                new_enquiries_today=new_today,
+                overdue_now=overdue_count,
+            )
+
+            # Lost reason breakdown
+            prem_by_rc = {p.rc_number.upper(): p.premium_amount for p in mapped_policies}
+            lost_map: dict[str, dict[str, float]] = {}
+            for e in mapped_enquiries:
+                if e.status == "Lost":
+                    reason = e.lost_reason or "Unspecified"
+                    bucket = lost_map.setdefault(reason, {"count": 0.0, "premium": 0.0})
+                    bucket["count"] += 1.0
+                    bucket["premium"] += prem_by_rc.get(e.rc_number.upper(), 0.0)
+            lost_reason_breakdown = [
+                InsuranceLostReasonPoint(
+                    reason=r,
+                    count=int(v["count"]),
+                    premium_lost=round(v["premium"], 2),
+                )
+                for r, v in sorted(lost_map.items(), key=lambda x: -x[1]["count"])
+            ]
+
         return InsuranceOverviewResponse(
             centres=centres,
             staff_names=staff_names,
@@ -2426,6 +2541,10 @@ class OwnerService:
             overdue_followups_count=overdue_count,
             active_policies_count=len(active_policies),
             upcoming_renewals_count=len(upcoming_renewals),
+            total_commission_earned=total_commission_earned,
+            alerts=alerts,
+            daily_summary=daily_summary,
+            lost_reason_breakdown=lost_reason_breakdown,
             conversion_series=conversion_series,
             pending_followups=followups_today[:6] if followups_today else open_enquiries[:6],
             upcoming_renewals=upcoming_renewals[:8],
@@ -2500,9 +2619,26 @@ class OwnerService:
         self._ensure_insurance_enabled(ctx, enquiry.centre_id)
 
         changes: list[str] = []
-        if payload.status is not None and payload.status != enquiry.status:
-            enquiry.status = payload.status
-            changes.append(f"Status changed to {payload.status}")
+        if payload.status is not None:
+            if payload.status == "Lost":
+                clean_reason = (payload.lost_reason or "").strip()
+                if not clean_reason:
+                    raise BusinessRuleException(
+                        message="Please select a reason when marking an enquiry as Lost.",
+                        error_code="LOST_REASON_REQUIRED",
+                    )
+                enquiry.lost_reason = clean_reason
+            elif payload.status != enquiry.status:
+                enquiry.lost_reason = None
+
+            if payload.status != enquiry.status:
+                enquiry.status = payload.status
+                reason_suffix = (
+                    f" ({enquiry.lost_reason})"
+                    if payload.status == "Lost" and enquiry.lost_reason
+                    else ""
+                )
+                changes.append(f"Status changed to {payload.status}{reason_suffix}")
         if payload.assigned_to is not None:
             clean_staff = payload.assigned_to.strip() or None
             if clean_staff != enquiry.assigned_to:
@@ -2644,6 +2780,11 @@ class OwnerService:
         payload: InsurancePolicyCreateRequest,
     ) -> InsurancePolicyResponse:
         ctx = await self._get_org_context(current_user)
+        if ctx.role == "Operator" and not ctx.can_renew_insurance:
+            raise ForbiddenException(
+                message="You do not have permission to issue or renew insurance policies.",
+                error_code="INSUFFICIENT_ROLE_PERMISSION",
+            )
         org = ctx.org
 
         centre = await self.repo.get_owned_centre(org.id, payload.centre_id)
@@ -2651,6 +2792,13 @@ class OwnerService:
             raise NotFoundException("Centre not found in your organisation.")
         self._ensure_centre_allowed(ctx, centre.id)
         self._ensure_insurance_enabled(ctx, centre.id)
+
+        comm_pct = payload.commission_pct
+        comm_amt = (
+            payload.commission_amount
+            if payload.commission_amount is not None
+            else (payload.premium_amount * comm_pct / Decimal("100")).quantize(Decimal("0.01"))
+        )
 
         policy = InsurancePolicy(
             organisation_id=org.id,
@@ -2662,6 +2810,8 @@ class OwnerService:
             policy_number=payload.policy_number.strip() if payload.policy_number else None,
             policy_type=payload.policy_type.strip(),
             premium_amount=payload.premium_amount,
+            commission_pct=comm_pct,
+            commission_amount=comm_amt,
             expiry_date=payload.tp_expiry_date or payload.expiry_date,
             od_expiry_date=payload.od_expiry_date,
             tp_expiry_date=payload.tp_expiry_date or payload.expiry_date,
@@ -2680,6 +2830,11 @@ class OwnerService:
         payload: InsurancePolicyUpdateRequest,
     ) -> InsurancePolicyResponse:
         ctx = await self._get_org_context(current_user)
+        if ctx.role == "Operator" and not ctx.can_renew_insurance:
+            raise ForbiddenException(
+                message="You do not have permission to update insurance policies.",
+                error_code="INSUFFICIENT_ROLE_PERMISSION",
+            )
         org = ctx.org
         policy = await self.repo.get_owned_policy(org.id, policy_id)
         if policy is None:
@@ -2694,6 +2849,14 @@ class OwnerService:
             policy.policy_type = payload.policy_type.strip()
         if payload.premium_amount is not None:
             policy.premium_amount = payload.premium_amount
+        if payload.commission_pct is not None:
+            policy.commission_pct = payload.commission_pct
+        if payload.commission_amount is not None:
+            policy.commission_amount = payload.commission_amount
+        elif payload.commission_pct is not None or payload.premium_amount is not None:
+            policy.commission_amount = (
+                policy.premium_amount * policy.commission_pct / Decimal("100")
+            ).quantize(Decimal("0.01"))
         if payload.expiry_date is not None:
             policy.expiry_date = payload.expiry_date
         if payload.od_expiry_date is not None:
@@ -2829,6 +2992,107 @@ class OwnerService:
 
         await self.session.commit()
         return BulkAssignRenewalsResponse(assigned_count=assigned_count)
+
+    async def ask_insurance_ai(
+        self,
+        current_user: User,
+        payload: InsuranceAiQueryRequest,
+    ) -> InsuranceAiQueryResponse:
+        """Answer an owner/manager natural-language question about insurance operations."""
+        await self._get_org_context(current_user, allowed_roles=("Owner", "Manager"))
+        overview = await self.get_insurance_overview(current_user, centre_id=payload.centre_id)
+
+        today = utc_now().date()
+        in_3d = today + timedelta(days=3)
+        today_str = today.isoformat()
+
+        open_statuses = {"New", "Contacted", "Quote Shared", "Follow-up", "Open"}
+        assigned_rcs = {
+            e.rc_number.upper()
+            for e in overview.enquiries
+            if e.status in open_statuses and e.assigned_to and e.assigned_to.strip()
+        }
+        expiring_30d = [
+            p
+            for p in overview.policies
+            if p.status in {"Active", "Expiring Soon", "OD Expired"}
+            and today <= p.expiry_date <= today + timedelta(days=30)
+        ]
+        expired = [p for p in overview.policies if p.status == "Expired"]
+        unassigned_expiring = [
+            p for p in [*expiring_30d, *expired] if p.rc_number.upper() not in assigned_rcs
+        ]
+        expiring_3d_unassigned = [
+            p
+            for p in expiring_30d
+            if p.expiry_date <= in_3d and p.rc_number.upper() not in assigned_rcs
+        ]
+
+        overdue_by_staff: dict[str, int] = {}
+        staff_map: dict[str, dict[str, int | str]] = {}
+        for sname in overview.staff_names:
+            staff_map[sname] = {
+                "staff": sname,
+                "assigned": 0,
+                "calls_today": 0,
+                "whatsapp_today": 0,
+                "total_calls_wa": 0,
+                "overdue": 0,
+                "converted": 0,
+            }
+
+        for e in overview.enquiries:
+            if e.is_overdue and e.status in open_statuses:
+                k = e.assigned_to or "Unassigned"
+                overdue_by_staff[k] = overdue_by_staff.get(k, 0) + 1
+            if e.assigned_to:
+                row = staff_map.setdefault(
+                    e.assigned_to,
+                    {
+                        "staff": e.assigned_to,
+                        "assigned": 0,
+                        "calls_today": 0,
+                        "whatsapp_today": 0,
+                        "total_calls_wa": 0,
+                        "overdue": 0,
+                        "converted": 0,
+                    },
+                )
+                row["assigned"] = int(row["assigned"]) + 1
+                if e.is_overdue and e.status in open_statuses:
+                    row["overdue"] = int(row["overdue"]) + 1
+                if e.status == "Converted":
+                    row["converted"] = int(row["converted"]) + 1
+                for act in e.activities:
+                    if act.kind in {"call", "whatsapp"}:
+                        row["total_calls_wa"] = int(row["total_calls_wa"]) + 1
+                        if str(act.created_at).startswith(today_str):
+                            if act.kind == "call":
+                                row["calls_today"] = int(row["calls_today"]) + 1
+                            else:
+                                row["whatsapp_today"] = int(row["whatsapp_today"]) + 1
+
+        snapshot = {
+            "total_policies": len(overview.policies),
+            "active_policies": overview.active_policies_count,
+            "expiring_soon_30d": len(expiring_30d),
+            "expired_policies": len(expired),
+            "unassigned_expiring_count": len(unassigned_expiring),
+            "expiring_3d_unassigned": len(expiring_3d_unassigned),
+            "total_premium_at_risk": round(sum(p.premium_amount for p in expiring_30d), 2),
+            "total_commission_earned": overview.total_commission_earned,
+            "open_enquiries": overview.open_enquiries_count,
+            "overdue_followups": overview.overdue_followups_count,
+            "overdue_by_staff": overdue_by_staff,
+            "daily_summary": overview.daily_summary.model_dump() if overview.daily_summary else {},
+            "staff_scorecard": list(staff_map.values()),
+            "lost_reasons": {
+                lp.reason: {"count": lp.count, "premium": lp.premium_lost}
+                for lp in overview.lost_reason_breakdown
+            },
+        }
+        answer, engine, highlights = await answer_insurance_query(payload.question, snapshot)
+        return InsuranceAiQueryResponse(answer=answer, engine=engine, highlights=highlights)
 
     async def extract_policy_ocr(self, file: UploadFile) -> PolicyOcrExtractResponse:
         """Extract motor insurance policy fields from an uploaded PDF or image."""

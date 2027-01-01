@@ -22,6 +22,7 @@ wheels/
 
 # Virtual environments
 .venv/
+.venv*/
 venv/
 ENV/
 env/
@@ -52,3 +53,17 @@ Thumbs.db
 
 # Local file uploads
 uploads/
+
+# Database backups
+backups/
+backup/
+*.sql
+*.sql.gz
+
+# Local deployment tools
+.tools/
+
+# Deployment credentials and private keys
+.deploy/
+*.pem
+*.key

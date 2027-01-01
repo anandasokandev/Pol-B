@@ -3,7 +3,7 @@
 import os
 from collections.abc import AsyncGenerator
 
-import pytest
+import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -19,20 +19,22 @@ from app.main import app
 from app.modules.users.models import User
 
 
-@pytest.fixture(scope="session")
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def test_engine():
     """Create an isolated async engine for the PostgreSQL test database."""
     engine = create_async_engine(settings.TEST_DATABASE_URL, poolclass=NullPool)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
-    yield engine
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
-    await engine.dispose()
+    try:
+        yield engine
+    finally:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+        await engine.dispose()
 
 
-@pytest.fixture
+@pytest_asyncio.fixture
 async def db_session(test_engine) -> AsyncGenerator[AsyncSession, None]:
     """Provide an isolated database session that rolls back after each test."""
     connection = await test_engine.connect()
@@ -43,13 +45,15 @@ async def db_session(test_engine) -> AsyncGenerator[AsyncSession, None]:
         expire_on_commit=False,
         autoflush=False,
     )
-    async with session_factory() as session:
-        yield session
-    await transaction.rollback()
-    await connection.close()
+    try:
+        async with session_factory() as session:
+            yield session
+    finally:
+        await transaction.rollback()
+        await connection.close()
 
 
-@pytest.fixture
+@pytest_asyncio.fixture
 async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
     """Provide an HTTPX AsyncClient wired to the test database session."""
 
@@ -63,7 +67,7 @@ async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
     app.dependency_overrides.clear()
 
 
-@pytest.fixture
+@pytest_asyncio.fixture
 async def superadmin_user(db_session: AsyncSession) -> User:
     """Create an active Super Admin user."""
     user = User(
@@ -79,7 +83,7 @@ async def superadmin_user(db_session: AsyncSession) -> User:
     return user
 
 
-@pytest.fixture
+@pytest_asyncio.fixture
 async def standard_user(db_session: AsyncSession) -> User:
     """Create an active non-superadmin user."""
     user = User(

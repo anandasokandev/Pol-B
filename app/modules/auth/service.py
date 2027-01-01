@@ -122,11 +122,15 @@ class AuthService:
 
         from app.modules.owner.repository import OwnerRepository
 
-        desk_role, assigned_centre_ids = await OwnerRepository(
-            self.session
-        ).get_desk_access_for_user(user)
+        owner_repo = OwnerRepository(self.session)
+        desk_role, assigned_centre_ids = await owner_repo.get_desk_access_for_user(user)
+        can_renew_insurance = await owner_repo.get_staff_can_renew_insurance(user)
         user_resp = UserResponse.model_validate(user).model_copy(
-            update={"desk_role": desk_role, "assigned_centre_ids": assigned_centre_ids}
+            update={
+                "desk_role": desk_role,
+                "assigned_centre_ids": assigned_centre_ids,
+                "can_renew_insurance": can_renew_insurance,
+            }
         )
 
         logger.info("User logged in", extra={"extra_fields": {"user_id": str(user.id)}})

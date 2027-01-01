@@ -119,6 +119,7 @@ class CentreStaff(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     role: Mapped[str] = mapped_column(String(50), default="Operator", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    can_renew_insurance: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     centre: Mapped[Centre] = relationship(back_populates="staff_assignments")
     user: Mapped["User"] = relationship()

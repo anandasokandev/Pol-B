@@ -28,6 +28,8 @@ from app.modules.owner.schemas import (
     FinanceTransactionCreateRequest,
     FinanceTransactionResponse,
     InsuranceActivityCreateRequest,
+    InsuranceAiQueryRequest,
+    InsuranceAiQueryResponse,
     InsuranceEnquiryCreateRequest,
     InsuranceEnquiryResponse,
     InsuranceEnquiryStatusRequest,
@@ -295,6 +297,20 @@ async def bulk_assign_insurance_renewals(
     """Bulk-assign or round-robin distribute expiring policies to staff."""
     data = await OwnerService(session).bulk_assign_renewals(current_user, payload)
     return SuccessResponse(message="Renewals assigned successfully.", data=data)
+
+
+@router.post(
+    "/insurance/ai-query",
+    response_model=SuccessResponse[InsuranceAiQueryResponse],
+)
+async def ask_insurance_ai(
+    payload: InsuranceAiQueryRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[InsuranceAiQueryResponse]:
+    """Ask the Owner Insurance AI assistant a question."""
+    data = await OwnerService(session).ask_insurance_ai(current_user, payload)
+    return SuccessResponse(message="AI response generated.", data=data)
 
 
 @router.get("/uploads/policies/{filename}")

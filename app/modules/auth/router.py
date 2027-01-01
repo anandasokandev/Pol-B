@@ -101,11 +101,15 @@ async def get_me(
     """Return the currently authenticated user's profile."""
     from app.modules.owner.repository import OwnerRepository
 
-    desk_role, assigned_centre_ids = await OwnerRepository(session).get_desk_access_for_user(
-        current_user
-    )
+    owner_repo = OwnerRepository(session)
+    desk_role, assigned_centre_ids = await owner_repo.get_desk_access_for_user(current_user)
+    can_renew_insurance = await owner_repo.get_staff_can_renew_insurance(current_user)
     user_resp = UserResponse.model_validate(current_user).model_copy(
-        update={"desk_role": desk_role, "assigned_centre_ids": assigned_centre_ids}
+        update={
+            "desk_role": desk_role,
+            "assigned_centre_ids": assigned_centre_ids,
+            "can_renew_insurance": can_renew_insurance,
+        }
     )
     return SuccessResponse(
         message="Current user retrieved.",

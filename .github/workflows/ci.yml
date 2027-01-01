@@ -41,7 +41,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --locked
+        run: uv sync --locked --python 3.12
 
       - name: Run Ruff lint
         run: uv run ruff check .
@@ -54,3 +54,13 @@ jobs:
 
       - name: Run Pytest suite
         run: uv run pytest -v
+
+      - name: Install production dependencies in an isolated environment
+        run: |
+          UV_PROJECT_ENVIRONMENT=.venv-production uv sync --locked --no-dev --python 3.12
+
+      - name: Smoke-test production-only application import
+        env:
+          UV_PROJECT_ENVIRONMENT: .venv-production
+        run: |
+          uv run --no-dev --python 3.12 python -c "from app.main import app; assert app.title"

@@ -265,6 +265,7 @@ class InsuranceEnquiry(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         DateTime(timezone=True), nullable=True, index=True
     )
     status: Mapped[str] = mapped_column(String(20), default="New", index=True, nullable=False)
+    lost_reason: Mapped[str | None] = mapped_column(String(80), nullable=True)
     notes: Mapped[str | None] = mapped_column(String(255), nullable=True)
     activities: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list, nullable=False)
     quotations: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list, nullable=False)
@@ -297,6 +298,12 @@ class InsurancePolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     policy_number: Mapped[str | None] = mapped_column(String(80), nullable=True)
     policy_type: Mapped[str] = mapped_column(String(40), default="Comprehensive", nullable=False)
     premium_amount: Mapped[Decimal] = mapped_column(
+        Numeric(12, 2), default=Decimal("0.00"), nullable=False
+    )
+    commission_pct: Mapped[Decimal] = mapped_column(
+        Numeric(5, 2), default=Decimal("0.00"), nullable=False
+    )
+    commission_amount: Mapped[Decimal] = mapped_column(
         Numeric(12, 2), default=Decimal("0.00"), nullable=False
     )
     expiry_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)

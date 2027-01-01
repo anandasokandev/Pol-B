@@ -184,6 +184,7 @@ class OwnerStaffMemberResponse(BaseModel):
     role: str
     assigned_centres: list[OwnerStaffCentreBadge]
     all_centres: bool = False
+    can_renew_insurance: bool = False
     status: str
     last_active_at: datetime | None = None
 
@@ -206,8 +207,10 @@ class OwnerStaffCreateRequest(BaseModel):
     phone: str = Field(min_length=10, max_length=20)
     role: str = Field(pattern="^(Manager|Operator)$")
     centre_ids: list[uuid.UUID] = Field(min_length=1)
+    can_renew_insurance: bool = False
     password: str | None = Field(default=None, min_length=8, max_length=128)
     invite: bool = False
+    can_renew_insurance: bool = False
 
 
 class OwnerStaffUpdateRequest(BaseModel):
@@ -217,6 +220,7 @@ class OwnerStaffUpdateRequest(BaseModel):
     phone: str = Field(min_length=10, max_length=20)
     role: str = Field(pattern="^(Manager|Operator)$")
     centre_ids: list[uuid.UUID] = Field(min_length=1)
+    can_renew_insurance: bool = False
 
 
 class OwnerStaffStatusRequest(BaseModel):
@@ -695,6 +699,7 @@ class InsuranceEnquiryResponse(BaseModel):
     assigned_to: str | None = None
     followup_at: datetime | None = None
     status: str
+    lost_reason: str | None = None
     is_overdue: bool = False
     notes: str | None = None
     has_linked_customer: bool = False
@@ -717,6 +722,8 @@ class InsurancePolicyResponse(BaseModel):
     policy_number: str | None = None
     policy_type: str
     premium_amount: float
+    commission_pct: float = 0.0
+    commission_amount: float = 0.0
     expiry_date: date
     od_expiry_date: date | None = None
     tp_expiry_date: date | None = None
@@ -724,6 +731,36 @@ class InsurancePolicyResponse(BaseModel):
     document_name: str | None = None
     status: str
     notes: str | None = None
+
+
+class InsuranceAlertItem(BaseModel):
+    """Actionable owner alert for overdue follow-ups or unassigned expiring renewals."""
+
+    id: str
+    severity: Literal["critical", "warning", "info"]
+    title: str
+    detail: str
+    target_tab: Literal["Enquiries", "Renewals"] = "Renewals"
+    staff_name: str | None = None
+
+
+class InsuranceDailySummary(BaseModel):
+    """Today's insurance team activity & conversion summary."""
+
+    calls_today: int = 0
+    whatsapp_today: int = 0
+    quotes_today: int = 0
+    converted_today: int = 0
+    new_enquiries_today: int = 0
+    overdue_now: int = 0
+
+
+class InsuranceLostReasonPoint(BaseModel):
+    """Aggregated lost enquiry breakdown by reason."""
+
+    reason: str
+    count: int
+    premium_lost: float = 0.0
 
 
 class InsuranceOverviewResponse(BaseModel):
@@ -737,6 +774,10 @@ class InsuranceOverviewResponse(BaseModel):
     overdue_followups_count: int
     active_policies_count: int
     upcoming_renewals_count: int
+    total_commission_earned: float = 0.0
+    alerts: list[InsuranceAlertItem] = Field(default_factory=list)
+    daily_summary: InsuranceDailySummary | None = None
+    lost_reason_breakdown: list[InsuranceLostReasonPoint] = Field(default_factory=list)
     conversion_series: list[InsuranceConversionPoint]
     pending_followups: list[InsuranceEnquiryResponse]
     upcoming_renewals: list[InsurancePolicyResponse]
@@ -776,6 +817,7 @@ class InsuranceEnquiryStatusRequest(BaseModel):
     )
     assigned_to: str | None = Field(default=None, max_length=100)
     followup_at: datetime | None = None
+    lost_reason: str | None = Field(default=None, max_length=80)
     remark: str | None = Field(default=None, max_length=255)
 
 
@@ -798,6 +840,8 @@ class InsurancePolicyCreateRequest(BaseModel):
     policy_number: str | None = Field(default=None, max_length=80)
     policy_type: str = Field(default="Comprehensive", max_length=40)
     premium_amount: Decimal = Field(default=Decimal("0.00"), ge=0)
+    commission_pct: Decimal = Field(default=Decimal("0.00"), ge=0, le=100)
+    commission_amount: Decimal | None = Field(default=None, ge=0)
     expiry_date: date
     od_expiry_date: date | None = None
     tp_expiry_date: date | None = None
@@ -818,6 +862,8 @@ class InsurancePolicyUpdateRequest(BaseModel):
     policy_number: str | None = Field(default=None, max_length=80)
     policy_type: str | None = Field(default=None, max_length=40)
     premium_amount: Decimal | None = Field(default=None, ge=0)
+    commission_pct: Decimal | None = Field(default=None, ge=0, le=100)
+    commission_amount: Decimal | None = Field(default=None, ge=0)
     expiry_date: date | None = None
     od_expiry_date: date | None = None
     tp_expiry_date: date | None = None
@@ -837,6 +883,21 @@ class BulkAssignRenewalsResponse(BaseModel):
     """Result of bulk renewal assignment."""
 
     assigned_count: int
+
+
+class InsuranceAiQueryRequest(BaseModel):
+    """Natural-language question for the Owner Insurance AI assistant."""
+
+    question: str = Field(min_length=2, max_length=500)
+    centre_id: uuid.UUID | None = None
+
+
+class InsuranceAiQueryResponse(BaseModel):
+    """AI assistant answer backed by Gemini and/or Smart Query Engine."""
+
+    answer: str
+    engine: Literal["gemini", "smart_engine"]
+    highlights: list[str] = Field(default_factory=list)
 
 
 class PolicyOcrExtractResponse(BaseModel):

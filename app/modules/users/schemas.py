@@ -37,6 +37,7 @@ class UserResponse(BaseModel):
     updated_at: datetime
     desk_role: Literal["Owner", "Manager", "Operator"] | None = None
     assigned_centre_ids: list[uuid.UUID] = Field(default_factory=list)
+    can_renew_insurance: bool = False
 
 
 class UserCreateRequest(BaseModel):
