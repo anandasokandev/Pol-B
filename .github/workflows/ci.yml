@@ -49,6 +49,11 @@ jobs:
       - name: Run Ruff format check
         run: uv run ruff format --check .
 
+      - name: Verify a single Alembic head
+        run: |
+          head_count=$(uv run alembic heads | grep -c ' (head)$')
+          test "$head_count" -eq 1
+
       - name: Validate Alembic migrations
         run: uv run alembic upgrade head
 
