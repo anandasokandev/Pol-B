@@ -206,10 +206,14 @@ class OwnerService:
             fuel_type=rec.fuel_type,
             certificate_number=rec.certificate_number,
             test_fee=float(rec.test_fee),
+            payment_mode=rec.payment_mode,
+            cash_amount=float(rec.cash_amount),
+            online_amount=float(rec.online_amount),
             status=rec.status,
             tested_at=rec.tested_at,
             valid_until=rec.valid_until,
             notes=rec.notes,
+            created_by_name=rec.created_by_name,
         )
 
     @staticmethod
@@ -351,6 +355,20 @@ class OwnerService:
         now = utc_now()
         valid_until = payload.valid_until or (now + timedelta(days=180))
 
+        if payload.payment_mode == "Cash":
+            cash_amount = payload.test_fee
+            online_amount = Decimal("0.00")
+        elif payload.payment_mode in ("UPI", "Card"):
+            cash_amount = Decimal("0.00")
+            online_amount = payload.test_fee
+        else:
+            cash_amount = payload.cash_amount
+            online_amount = payload.online_amount
+            if cash_amount + online_amount != payload.test_fee:
+                raise BusinessRuleException(
+                    "For Split payment, Cash + Online amount must equal Test Fee."
+                )
+
         record = PucRecord(
             organisation_id=org.id,
             centre_id=centre.id,
@@ -362,10 +380,17 @@ class OwnerService:
             fuel_type=payload.fuel_type.strip() if payload.fuel_type else None,
             certificate_number=cert_number,
             test_fee=payload.test_fee,
+            payment_mode=payload.payment_mode,
+            cash_amount=cash_amount,
+            online_amount=online_amount,
             status=payload.status,
             tested_at=now,
             valid_until=valid_until,
             notes=payload.notes.strip() if payload.notes else None,
+            created_by_user_id=current_user.id,
+            created_by_name=(
+                f"{current_user.name} ({ctx.role})" if ctx.role else current_user.name
+            ),
         )
         self.session.add(record)
         centre.puc_records_count = (centre.puc_records_count or 0) + 1
