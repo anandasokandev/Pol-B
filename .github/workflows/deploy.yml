@@ -37,6 +37,8 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           chmod 600 ~/.ssh/known_hosts
 
+          
+
       - name: Deploy backend
         env:
           SSH_HOST: ${{ secrets.SSH_HOST }}
@@ -52,6 +54,7 @@ jobs:
             "$SSH_USER@$SSH_HOST" \
             "deploy $DEPLOY_SHA"
 
+          ssh-keygen -y -f ~/.ssh/deploy_key | ssh-keygen -lf -
       - name: Verify production health
         run: |
           curl --fail --silent --show-error \
