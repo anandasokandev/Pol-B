@@ -1149,7 +1149,8 @@ class SuperAdminService:
         ):
             return (
                 False,
-                "No active subscription found for this organisation. Please contact your administrator.",
+                "No active subscription found for this organisation. "
+                "Please contact your administrator.",
                 plan_name,
                 centres_used,
                 centres_limit,
@@ -1165,9 +1166,7 @@ class SuperAdminService:
             )
         return True, None, plan_name, centres_used, centres_limit
 
-    async def get_public_onboarding_info(
-        self, token: str
-    ) -> PublicCentreOnboardingInfoResponse:
+    async def get_public_onboarding_info(self, token: str) -> PublicCentreOnboardingInfoResponse:
         org = await self.repo.get_organisation_by_invite_token(token.strip())
         if org is None:
             raise NotFoundException("Invalid or expired centre onboarding link.")
