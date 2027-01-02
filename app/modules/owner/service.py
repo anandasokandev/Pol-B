@@ -267,9 +267,7 @@ class OwnerService:
             start_dt=start_dt,
             end_dt=end_dt,
         )
-        all_records = await self.repo.get_records_for_reports(
-            org.id, centre_id=effective_centre_id
-        )
+        all_records = await self.repo.get_records_for_reports(org.id, centre_id=effective_centre_id)
         if start_dt is not None:
             all_records = [r for r in all_records if r.tested_at >= start_dt]
         if end_dt is not None:
@@ -730,9 +728,7 @@ class OwnerService:
 
         assignments = await self.repo.get_org_staff_assignments(org.id)
         if ctx.allowed_centre_ids is not None:
-            assignments = [
-                a for a in assignments if a.centre_id in ctx.allowed_centre_ids
-            ]
+            assignments = [a for a in assignments if a.centre_id in ctx.allowed_centre_ids]
         all_members = self._build_staff_members(current_user, assignments)
         if ctx.role == "Manager":
             all_members = [m for m in all_members if m.role == "Operator"]
@@ -1132,9 +1128,7 @@ class OwnerService:
         ):
             effective_centre_id = next(iter(ctx.allowed_centre_ids))
 
-        puc_records = await self.repo.get_records_for_reports(
-            org.id, centre_id=effective_centre_id
-        )
+        puc_records = await self.repo.get_records_for_reports(org.id, centre_id=effective_centre_id)
         manual_txs = await self.repo.list_finance_transactions(
             org.id, centre_id=effective_centre_id
         )
@@ -1900,9 +1894,7 @@ class OwnerService:
         monthly_price = float(plan.monthly_price or 0) if plan else 0.0
         yearly_price = float(plan.yearly_price or 0) if plan else 0.0
         multiplier = (
-            max(1, sub.purchased_centres or centres_count)
-            if pricing_model == "Per-Centre"
-            else 1
+            max(1, sub.purchased_centres or centres_count) if pricing_model == "Per-Centre" else 1
         )
 
         effective_status = "Expired" if is_expired else sub.status
@@ -2333,18 +2325,11 @@ class OwnerService:
         enabled_insurance_ids = self._ensure_insurance_enabled(ctx, centre_id)
 
         effective_centre_id = centre_id
-        if (
-            effective_centre_id is None
-            and len(enabled_insurance_ids) == 1
-        ):
+        if effective_centre_id is None and len(enabled_insurance_ids) == 1:
             effective_centre_id = next(iter(enabled_insurance_ids))
 
-        enquiries = await self.repo.list_insurance_enquiries(
-            org.id, centre_id=effective_centre_id
-        )
-        policies = await self.repo.list_insurance_policies(
-            org.id, centre_id=effective_centre_id
-        )
+        enquiries = await self.repo.list_insurance_enquiries(org.id, centre_id=effective_centre_id)
+        policies = await self.repo.list_insurance_policies(org.id, centre_id=effective_centre_id)
         if centre_id is None:
             enquiries = [e for e in enquiries if e.centre_id in enabled_insurance_ids]
             policies = [p for p in policies if p.centre_id in enabled_insurance_ids]
