@@ -53,9 +53,7 @@ class OwnerRepository:
         )
         return (await self.session.execute(staff_stmt)).scalar_one_or_none()
 
-    async def get_desk_access_for_user(
-        self, user: User
-    ) -> tuple[str | None, list[uuid.UUID]]:
+    async def get_desk_access_for_user(self, user: User) -> tuple[str | None, list[uuid.UUID]]:
         """Resolve (desk_role, assigned_centre_ids) for a non-superadmin user."""
         if user.is_superadmin:
             return None, []
@@ -70,13 +68,17 @@ class OwnerRepository:
             return "Owner", [c.id for c in org.centres]
 
         staff_rows = (
-            await self.session.execute(
-                select(CentreStaff).where(
-                    CentreStaff.user_id == user.id,
-                    CentreStaff.is_active.is_(True),
+            (
+                await self.session.execute(
+                    select(CentreStaff).where(
+                        CentreStaff.user_id == user.id,
+                        CentreStaff.is_active.is_(True),
+                    )
                 )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         if not staff_rows:
             return None, []
 

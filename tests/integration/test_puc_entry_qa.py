@@ -213,10 +213,14 @@ async def test_tc_puc_004_customer_auto_upsert_and_no_duplicate_rc(
     assert r3.status_code == 201
 
     cust_rows = (
-        await db_session.execute(
-            select(CustomerProfile).where(CustomerProfile.organisation_id == org.id)
+        (
+            await db_session.execute(
+                select(CustomerProfile).where(CustomerProfile.organisation_id == org.id)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     assert len(cust_rows) == 1
     assert cust_rows[0].linked_rc_numbers == "KL07AA1111, KL07BB2222"
 
@@ -253,10 +257,14 @@ async def test_tc_puc_006_phone_format_normalization_on_customer_upsert(
     )
 
     cust_rows = (
-        await db_session.execute(
-            select(CustomerProfile).where(CustomerProfile.organisation_id == org.id)
+        (
+            await db_session.execute(
+                select(CustomerProfile).where(CustomerProfile.organisation_id == org.id)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     assert len(cust_rows) == 1, f"Expected 1 customer, found {len(cust_rows)}"
 
 
@@ -330,9 +338,7 @@ async def test_tc_puc_008_validation_rejects_invalid_inputs(
     bad_fields: dict,
 ) -> None:
     """TC-PUC-008: Invalid/blank name, short phone/RC, negative fee, or bad status -> 422."""
-    owner, _, centre = await _seed_owner_with_centre(
-        db_session, phone=f"98000100{idx:02d}"
-    )
+    owner, _, centre = await _seed_owner_with_centre(db_session, phone=f"98000100{idx:02d}")
     token = await _login_token(client, owner.phone, "OwnerPass123!")
 
     payload = {
