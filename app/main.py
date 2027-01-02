@@ -65,6 +65,11 @@ def create_application() -> FastAPI:
         return {"status": "alive"}
 
     @app.get("/health/ready", tags=["Health"], summary="Readiness probe")
+    @app.get(
+        f"{settings.API_V1_PREFIX}/health/ready",
+        tags=["Health"],
+        summary="Readiness probe (API v1)",
+    )
     async def health_ready(
         session: AsyncSession = Depends(get_db_session),
     ) -> JSONResponse:
