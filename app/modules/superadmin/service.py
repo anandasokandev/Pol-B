@@ -15,6 +15,7 @@ from app.core.security import hash_password
 from app.modules.superadmin.models import (
     Centre,
     Organisation,
+    OrganisationOwner,
     Plan,
     PlatformSetting,
     Subscription,
@@ -34,6 +35,9 @@ from app.modules.superadmin.schemas import (
     ExtendSubscriptionRequest,
     OrganisationCreateRequest,
     OrganisationListResponse,
+    OrganisationOwnerCreateRequest,
+    OrganisationOwnerResponse,
+    OrganisationOwnerUpdateRequest,
     OrganisationSummaryResponse,
     OrganisationUpdateRequest,
     OverviewResponse,
@@ -238,6 +242,10 @@ class SuperAdminService:
             centres_used=len(org.centres),
             centres_limit=self._effective_centres_limit(latest_sub),
             purchased_centres=latest_sub.purchased_centres if latest_sub else None,
+            owners_count=max(
+                1 if org.owner_user_id else 0,
+                sum(1 for ow in getattr(org, "owners", []) if ow.is_active),
+            ),
             centre_invite_token=getattr(org, "centre_invite_token", None),
             centre_invite_enabled=getattr(org, "centre_invite_enabled", True),
             status=org.status,
@@ -302,6 +310,15 @@ class SuperAdminService:
         )
         self.session.add(org)
         await self.session.flush()
+
+        self.session.add(
+            OrganisationOwner(
+                organisation_id=org.id,
+                user_id=owner_user.id,
+                is_primary=True,
+                is_active=True,
+            )
+        )
 
         if payload.plan_id is not None:
             plan = await self.repo.get_plan(str(payload.plan_id))
@@ -392,6 +409,15 @@ class SuperAdminService:
                     existing.email = normalized_email
                 existing.password_hash = hash_password(payload.password)
                 org.owner_user_id = existing.id
+                if await self.repo.get_org_owner(org.id, existing.id) is None:
+                    self.session.add(
+                        OrganisationOwner(
+                            organisation_id=org.id,
+                            user_id=existing.id,
+                            is_primary=True,
+                            is_active=True,
+                        )
+                    )
             else:
                 if normalized_email and await self.user_repo.get_by_email(normalized_email):
                     raise DuplicateRecordException("A user with this email already exists.")
@@ -406,6 +432,14 @@ class SuperAdminService:
                 self.session.add(new_user)
                 await self.session.flush()
                 org.owner_user_id = new_user.id
+                self.session.add(
+                    OrganisationOwner(
+                        organisation_id=org.id,
+                        user_id=new_user.id,
+                        is_primary=True,
+                        is_active=True,
+                    )
+                )
 
         await self.session.commit()
         loaded = await self.repo.get_organisation(str(org.id))
@@ -465,6 +499,9 @@ class SuperAdminService:
             owner_user = await self.user_repo.get_by_id(org.owner_user_id)
             if owner_user is not None and not owner_user.is_superadmin:
                 owner_user.is_active = status != "Suspended"
+        for ow in await self.repo.list_org_owners(org.id):
+            if ow.user is not None and not ow.user.is_superadmin and ow.is_active:
+                ow.user.is_active = status != "Suspended"
         await self.session.commit()
         loaded = await self.repo.get_organisation(str(org.id))
         assert loaded is not None
@@ -1080,6 +1117,121 @@ class SuperAdminService:
             data=existing.data,
             updated_at=existing.updated_at,
         )
+
+    # --- Multi-Owner Management ---
+    @staticmethod
+    def _map_owner_row(row: OrganisationOwner) -> OrganisationOwnerResponse:
+        assert row.user is not None
+        return OrganisationOwnerResponse(
+            user_id=row.user_id,
+            name=row.user.name,
+            phone=row.user.phone,
+            email=row.user.email,
+            is_primary=row.is_primary,
+            is_active=row.is_active,
+            created_at=row.created_at,
+        )
+
+    async def list_organisation_owners(self, identifier: str) -> list[OrganisationOwnerResponse]:
+        org = await self.repo.get_organisation(identifier)
+        if org is None:
+            raise NotFoundException("Organisation not found.")
+        rows = await self.repo.list_org_owners(org.id)
+        return [self._map_owner_row(r) for r in rows if r.user is not None]
+
+    async def add_organisation_owner(
+        self,
+        identifier: str,
+        payload: OrganisationOwnerCreateRequest,
+    ) -> OrganisationOwnerResponse:
+        org = await self.repo.get_organisation(identifier)
+        if org is None:
+            raise NotFoundException("Organisation not found.")
+
+        clean_phone = payload.phone.strip()
+        if await self.user_repo.get_by_phone(clean_phone) is not None:
+            raise DuplicateRecordException("A user with this phone number already exists.")
+
+        normalized_email = payload.email.strip().lower() if payload.email else None
+        if normalized_email and await self.user_repo.get_by_email(normalized_email) is not None:
+            raise DuplicateRecordException("A user with this email already exists.")
+
+        existing_rows = await self.repo.list_org_owners(org.id)
+        make_primary = payload.is_primary or len(existing_rows) == 0
+
+        new_user = User(
+            name=payload.name.strip(),
+            phone=clean_phone,
+            email=normalized_email,
+            password_hash=hash_password(payload.password),
+            is_superadmin=False,
+            is_active=org.status != "Suspended",
+        )
+        self.session.add(new_user)
+        await self.session.flush()
+
+        if make_primary:
+            for r in existing_rows:
+                r.is_primary = False
+            org.owner_user_id = new_user.id
+            org.owner_name = new_user.name
+            org.owner_phone = new_user.phone
+
+        mapping = OrganisationOwner(
+            organisation_id=org.id,
+            user_id=new_user.id,
+            is_primary=make_primary,
+            is_active=True,
+        )
+        self.session.add(mapping)
+        await self.session.commit()
+        refreshed = await self.repo.get_org_owner(org.id, new_user.id)
+        assert refreshed is not None
+        return self._map_owner_row(refreshed)
+
+    async def update_organisation_owner(
+        self,
+        identifier: str,
+        user_id: uuid.UUID,
+        payload: OrganisationOwnerUpdateRequest,
+    ) -> OrganisationOwnerResponse:
+        org = await self.repo.get_organisation(identifier)
+        if org is None:
+            raise NotFoundException("Organisation not found.")
+
+        rows = await self.repo.list_org_owners(org.id)
+        target = next((r for r in rows if r.user_id == user_id), None)
+        if target is None or target.user is None:
+            raise NotFoundException("Owner not found for this organisation.")
+
+        if payload.is_primary is True:
+            for r in rows:
+                r.is_primary = r.user_id == user_id
+            target.is_active = True
+            target.user.is_active = org.status != "Suspended"
+            org.owner_user_id = target.user_id
+            org.owner_name = target.user.name
+            org.owner_phone = target.user.phone
+
+        if payload.is_active is not None:
+            if not payload.is_active:
+                if target.is_primary:
+                    raise BusinessRuleException(
+                        "Transfer primary ownership before deactivating the primary owner."
+                    )
+                active_others = sum(1 for r in rows if r.user_id != user_id and r.is_active)
+                if active_others == 0:
+                    raise BusinessRuleException(
+                        "An organisation must have at least one active owner."
+                    )
+            target.is_active = payload.is_active
+            if not target.user.is_superadmin:
+                target.user.is_active = payload.is_active and org.status != "Suspended"
+
+        await self.session.commit()
+        refreshed = await self.repo.get_org_owner(org.id, user_id)
+        assert refreshed is not None
+        return self._map_owner_row(refreshed)
 
     # --- Shareable Centre Onboarding Link ---
     async def manage_centre_onboarding_link(

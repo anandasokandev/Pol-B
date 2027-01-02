@@ -19,7 +19,13 @@ from app.modules.owner.models import (
     OwnerSetting,
     PucRecord,
 )
-from app.modules.superadmin.models import Centre, CentreStaff, Organisation, Subscription
+from app.modules.superadmin.models import (
+    Centre,
+    CentreStaff,
+    Organisation,
+    OrganisationOwner,
+    Subscription,
+)
 from app.modules.users.models import User
 
 
@@ -37,6 +43,20 @@ class OwnerRepository:
             .options(selectinload(Organisation.centres))
         )
         org = (await self.session.execute(stmt)).scalar_one_or_none()
+        if org is not None:
+            return org
+
+        co_owner_stmt = (
+            select(Organisation)
+            .join(OrganisationOwner, OrganisationOwner.organisation_id == Organisation.id)
+            .where(
+                OrganisationOwner.user_id == user_id,
+                OrganisationOwner.is_active.is_(True),
+            )
+            .options(selectinload(Organisation.centres))
+            .limit(1)
+        )
+        org = (await self.session.execute(co_owner_stmt)).scalar_one_or_none()
         if org is not None:
             return org
 
@@ -64,6 +84,18 @@ class OwnerRepository:
             .options(selectinload(Organisation.centres))
         )
         org = (await self.session.execute(owner_stmt)).scalar_one_or_none()
+        if org is None:
+            co_owner_stmt = (
+                select(Organisation)
+                .join(OrganisationOwner, OrganisationOwner.organisation_id == Organisation.id)
+                .where(
+                    OrganisationOwner.user_id == user.id,
+                    OrganisationOwner.is_active.is_(True),
+                )
+                .options(selectinload(Organisation.centres))
+                .limit(1)
+            )
+            org = (await self.session.execute(co_owner_stmt)).scalar_one_or_none()
         if org is not None:
             return "Owner", [c.id for c in org.centres]
 
@@ -93,6 +125,12 @@ class OwnerRepository:
         org_stmt = select(Organisation.id).where(Organisation.owner_user_id == user.id)
         if (await self.session.execute(org_stmt)).scalar_one_or_none() is not None:
             return True
+        co_owner_stmt = select(OrganisationOwner.id).where(
+            OrganisationOwner.user_id == user.id,
+            OrganisationOwner.is_active.is_(True),
+        )
+        if (await self.session.execute(co_owner_stmt)).scalar_one_or_none() is not None:
+            return True
         staff_rows = (
             (
                 await self.session.execute(
@@ -110,6 +148,30 @@ class OwnerRepository:
         if any(row.role == "Manager" for row in staff_rows):
             return True
         return any(bool(row.can_renew_insurance) for row in staff_rows)
+
+    async def list_org_owners(self, organisation_id: uuid.UUID) -> list[OrganisationOwner]:
+        """List all owner records for an organisation."""
+        stmt = (
+            select(OrganisationOwner)
+            .where(OrganisationOwner.organisation_id == organisation_id)
+            .options(selectinload(OrganisationOwner.user))
+            .order_by(OrganisationOwner.is_primary.desc(), OrganisationOwner.created_at.asc())
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def get_org_owner(
+        self, organisation_id: uuid.UUID, user_id: uuid.UUID
+    ) -> OrganisationOwner | None:
+        """Fetch a specific owner mapping for an organisation."""
+        stmt = (
+            select(OrganisationOwner)
+            .where(
+                OrganisationOwner.organisation_id == organisation_id,
+                OrganisationOwner.user_id == user_id,
+            )
+            .options(selectinload(OrganisationOwner.user))
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
 
     async def get_owned_centre(
         self, organisation_id: uuid.UUID, centre_id: uuid.UUID

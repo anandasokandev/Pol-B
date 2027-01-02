@@ -119,6 +119,7 @@ class OrganisationSummaryResponse(BaseModel):
     centres_used: int = 0
     centres_limit: int = 0
     purchased_centres: int | None = None
+    owners_count: int = 1
     centre_invite_token: str | None = None
     centre_invite_enabled: bool = True
     status: str
@@ -184,6 +185,35 @@ class PublicCentreOnboardingCreateResponse(BaseModel):
     centres_used: int
     centres_limit: int
     remaining_slots: int
+
+
+class OrganisationOwnerResponse(BaseModel):
+    """Owner / partner entry belonging to an organisation."""
+
+    user_id: uuid.UUID
+    name: str
+    phone: str
+    email: str | None = None
+    is_primary: bool = False
+    is_active: bool = True
+    created_at: datetime
+
+
+class OrganisationOwnerCreateRequest(BaseModel):
+    """Request payload to add a new co-owner / partner to an organisation."""
+
+    name: str = Field(min_length=2, max_length=150)
+    phone: str = Field(min_length=10, max_length=20)
+    email: EmailStr | None = None
+    password: str = Field(min_length=8, max_length=128)
+    is_primary: bool = False
+
+
+class OrganisationOwnerUpdateRequest(BaseModel):
+    """Request payload to toggle active status or primary flag for a co-owner."""
+
+    is_active: bool | None = None
+    is_primary: bool | None = None
 
 
 class OrganisationListResponse(BaseModel):

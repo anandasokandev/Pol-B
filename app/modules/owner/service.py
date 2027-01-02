@@ -78,6 +78,10 @@ from app.modules.owner.schemas import (
     OwnerIncomeExpensePoint,
     OwnerLogoUploadResponse,
     OwnerOverviewResponse,
+    OwnerPartnerCreateRequest,
+    OwnerPartnerItem,
+    OwnerPartnerListResponse,
+    OwnerPartnerUpdateRequest,
     OwnerProfileUpdateRequest,
     OwnerReportsResponse,
     OwnerSettingSaveRequest,
@@ -105,7 +109,7 @@ from app.modules.owner.schemas import (
     RenewalItemResponse,
     RenewalListResponse,
 )
-from app.modules.superadmin.models import Centre, CentreStaff, Organisation
+from app.modules.superadmin.models import Centre, CentreStaff, Organisation, OrganisationOwner
 from app.modules.users.models import User
 
 
@@ -991,6 +995,126 @@ class OwnerService:
 
         await self.session.commit()
         return self._build_staff_members(current_user, staff_rows)[-1]
+
+    # --- Co-Owners / Partners ---
+    @staticmethod
+    def _map_partner_item(row: OrganisationOwner) -> OwnerPartnerItem:
+        assert row.user is not None
+        return OwnerPartnerItem(
+            user_id=row.user_id,
+            name=row.user.name,
+            phone=row.user.phone,
+            email=row.user.email,
+            is_primary=row.is_primary,
+            is_active=row.is_active,
+            created_at=row.created_at,
+        )
+
+    async def list_co_owners(self, current_user: User) -> OwnerPartnerListResponse:
+        ctx = await self._get_org_context(current_user, allowed_roles=("Owner",))
+        rows = await self.repo.list_org_owners(ctx.org.id)
+        items = [self._map_partner_item(r) for r in rows if r.user is not None]
+        is_primary = any(r.user_id == current_user.id and r.is_primary for r in rows) or (
+            ctx.org.owner_user_id == current_user.id
+        )
+        return OwnerPartnerListResponse(items=items, is_current_user_primary=is_primary)
+
+    async def add_co_owner(
+        self, current_user: User, payload: OwnerPartnerCreateRequest
+    ) -> OwnerPartnerItem:
+        ctx = await self._get_org_context(current_user, allowed_roles=("Owner",))
+        org = ctx.org
+
+        clean_phone = payload.phone.strip()
+        if await self.repo.get_user_by_phone(clean_phone) is not None:
+            raise DuplicateRecordException(
+                message="A user with this mobile number already exists.",
+                error_code="PHONE_ALREADY_EXISTS",
+            )
+        normalized_email = (
+            payload.email.strip().lower() if payload.email and payload.email.strip() else None
+        )
+        if normalized_email:
+            from app.modules.users.repository import UserRepository
+
+            if await UserRepository(self.session).get_by_email(normalized_email) is not None:
+                raise DuplicateRecordException(
+                    message="A user with this email already exists.",
+                    error_code="EMAIL_ALREADY_EXISTS",
+                )
+
+        new_user = User(
+            name=payload.name.strip(),
+            phone=clean_phone,
+            email=normalized_email,
+            password_hash=hash_password(payload.password),
+            is_superadmin=False,
+            is_active=org.status != "Suspended",
+        )
+        self.session.add(new_user)
+        await self.session.flush()
+
+        mapping = OrganisationOwner(
+            organisation_id=org.id,
+            user_id=new_user.id,
+            is_primary=False,
+            is_active=True,
+        )
+        self.session.add(mapping)
+        await self.session.commit()
+        refreshed = await self.repo.get_org_owner(org.id, new_user.id)
+        assert refreshed is not None
+        return self._map_partner_item(refreshed)
+
+    async def update_co_owner(
+        self,
+        current_user: User,
+        target_user_id: uuid.UUID,
+        payload: OwnerPartnerUpdateRequest,
+    ) -> OwnerPartnerItem:
+        ctx = await self._get_org_context(current_user, allowed_roles=("Owner",))
+        org = ctx.org
+        rows = await self.repo.list_org_owners(org.id)
+        is_caller_primary = any(r.user_id == current_user.id and r.is_primary for r in rows) or (
+            org.owner_user_id == current_user.id
+        )
+        if not is_caller_primary:
+            raise ForbiddenException(
+                message="Only the primary owner can modify co-owner status or primary ownership.",
+                error_code="INSUFFICIENT_ROLE_PERMISSION",
+            )
+
+        target = next((r for r in rows if r.user_id == target_user_id), None)
+        if target is None or target.user is None:
+            raise NotFoundException("Co-owner not found in your organisation.")
+
+        if payload.is_primary is True:
+            for r in rows:
+                r.is_primary = r.user_id == target_user_id
+            target.is_active = True
+            target.user.is_active = org.status != "Suspended"
+            org.owner_user_id = target.user_id
+            org.owner_name = target.user.name
+            org.owner_phone = target.user.phone
+
+        if payload.is_active is not None:
+            if not payload.is_active:
+                if target.is_primary:
+                    raise BusinessRuleException(
+                        "Transfer primary ownership before deactivating the primary owner."
+                    )
+                if sum(1 for r in rows if r.user_id != target_user_id and r.is_active) == 0:
+                    raise BusinessRuleException(
+                        "An organisation must have at least one active owner."
+                    )
+            target.is_active = payload.is_active
+            if not target.user.is_superadmin:
+                target.user.is_active = payload.is_active and org.status != "Suspended"
+
+        await self.session.commit()
+        refreshed = await self.repo.get_org_owner(org.id, target_user_id)
+        assert refreshed is not None
+        return self._map_partner_item(refreshed)
 
     async def get_reports(
         self,

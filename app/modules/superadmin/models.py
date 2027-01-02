@@ -5,7 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -74,6 +74,41 @@ class Organisation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         back_populates="organisation",
         cascade="all, delete-orphan",
     )
+    owners: Mapped[list["OrganisationOwner"]] = relationship(
+        back_populates="organisation",
+        cascade="all, delete-orphan",
+    )
+
+
+class OrganisationOwner(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Owner / partner login mapping for an organisation (supports multiple co-owners)."""
+
+    __tablename__ = "organisation_owners"
+    __table_args__ = (
+        UniqueConstraint("organisation_id", "user_id", name="uq_organisation_owners_org_user"),
+    )
+
+    organisation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organisations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    is_primary: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="true", nullable=False
+    )
+
+    organisation: Mapped[Organisation] = relationship(back_populates="owners")
+    user: Mapped["User"] = relationship()
 
 
 class Centre(UUIDPrimaryKeyMixin, TimestampMixin, Base):

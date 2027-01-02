@@ -45,6 +45,10 @@ from app.modules.owner.schemas import (
     OwnerFinanceOverviewResponse,
     OwnerLogoUploadResponse,
     OwnerOverviewResponse,
+    OwnerPartnerCreateRequest,
+    OwnerPartnerItem,
+    OwnerPartnerListResponse,
+    OwnerPartnerUpdateRequest,
     OwnerProfileUpdateRequest,
     OwnerReportsResponse,
     OwnerSettingSaveRequest,
@@ -793,3 +797,40 @@ async def update_owner_profile(
     """Update the logged-in owner's profile details."""
     updated = await OwnerService(session).update_owner_profile(current_user, payload)
     return SuccessResponse(message="Profile updated successfully.", data=updated)
+
+
+@router.get("/owners", response_model=SuccessResponse[OwnerPartnerListResponse])
+async def list_co_owners(
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerPartnerListResponse]:
+    """List all owners / partners for the current organisation."""
+    data = await OwnerService(session).list_co_owners(current_user)
+    return SuccessResponse(message="Organisation owners retrieved.", data=data)
+
+
+@router.post(
+    "/owners",
+    response_model=SuccessResponse[OwnerPartnerItem],
+    status_code=status.HTTP_201_CREATED,
+)
+async def add_co_owner(
+    payload: OwnerPartnerCreateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerPartnerItem]:
+    """Add a new co-owner / partner to the current organisation."""
+    data = await OwnerService(session).add_co_owner(current_user, payload)
+    return SuccessResponse(message="Co-owner added successfully.", data=data)
+
+
+@router.patch("/owners/{user_id}", response_model=SuccessResponse[OwnerPartnerItem])
+async def update_co_owner(
+    user_id: uuid.UUID,
+    payload: OwnerPartnerUpdateRequest,
+    current_user: User = Depends(get_current_active_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OwnerPartnerItem]:
+    """Update active status or transfer primary ownership for a co-owner."""
+    data = await OwnerService(session).update_co_owner(current_user, user_id, payload)
+    return SuccessResponse(message="Co-owner updated successfully.", data=data)

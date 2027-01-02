@@ -236,6 +236,41 @@ class OwnerStaffStatusRequest(BaseModel):
     status: str = Field(pattern="^(Active|Inactive)$")
 
 
+class OwnerPartnerItem(BaseModel):
+    """Co-owner / partner entry for an organisation."""
+
+    user_id: uuid.UUID
+    name: str
+    phone: str
+    email: str | None = None
+    is_primary: bool = False
+    is_active: bool = True
+    created_at: datetime
+
+
+class OwnerPartnerListResponse(BaseModel):
+    """List of co-owners / partners and whether the caller is the primary owner."""
+
+    items: list[OwnerPartnerItem]
+    is_current_user_primary: bool
+
+
+class OwnerPartnerCreateRequest(BaseModel):
+    """Request payload for an owner to add a co-owner / partner."""
+
+    name: str = Field(min_length=2, max_length=150)
+    phone: str = Field(min_length=10, max_length=20)
+    email: str | None = Field(default=None, max_length=255)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class OwnerPartnerUpdateRequest(BaseModel):
+    """Request payload to activate/deactivate a co-owner or transfer primary ownership."""
+
+    is_active: bool | None = None
+    is_primary: bool | None = None
+
+
 class OwnerIncomeExpensePoint(BaseModel):
     """Income and expense bar point for Reports chart."""
 

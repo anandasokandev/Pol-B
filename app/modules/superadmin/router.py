@@ -20,6 +20,9 @@ from app.modules.superadmin.schemas import (
     ExtendSubscriptionRequest,
     OrganisationCreateRequest,
     OrganisationListResponse,
+    OrganisationOwnerCreateRequest,
+    OrganisationOwnerResponse,
+    OrganisationOwnerUpdateRequest,
     OrganisationSummaryResponse,
     OrganisationUpdateRequest,
     OverviewResponse,
@@ -224,6 +227,53 @@ async def set_organisation_password(
     """Create or reset login credentials for an organisation owner."""
     org = await SuperAdminService(session).set_organisation_password(identifier, payload)
     return SuccessResponse(message="Owner password saved successfully.", data=org)
+
+
+@router.get(
+    "/organisations/{identifier}/owners",
+    response_model=SuccessResponse[list[OrganisationOwnerResponse]],
+)
+async def list_organisation_owners(
+    identifier: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[list[OrganisationOwnerResponse]]:
+    """List all owners / partners for an organisation."""
+    owners = await SuperAdminService(session).list_organisation_owners(identifier)
+    return SuccessResponse(message="Organisation owners retrieved.", data=owners)
+
+
+@router.post(
+    "/organisations/{identifier}/owners",
+    response_model=SuccessResponse[OrganisationOwnerResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def add_organisation_owner(
+    identifier: str,
+    payload: OrganisationOwnerCreateRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OrganisationOwnerResponse]:
+    """Add a new co-owner / partner to an organisation."""
+    owner = await SuperAdminService(session).add_organisation_owner(identifier, payload)
+    return SuccessResponse(message="Co-owner added successfully.", data=owner)
+
+
+@router.patch(
+    "/organisations/{identifier}/owners/{user_id}",
+    response_model=SuccessResponse[OrganisationOwnerResponse],
+)
+async def update_organisation_owner(
+    identifier: str,
+    user_id: str,
+    payload: OrganisationOwnerUpdateRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[OrganisationOwnerResponse]:
+    """Update active status or primary ownership for an organisation owner."""
+    import uuid as _uuid
+
+    owner = await SuperAdminService(session).update_organisation_owner(
+        identifier, _uuid.UUID(user_id), payload
+    )
+    return SuccessResponse(message="Organisation owner updated.", data=owner)
 
 
 @router.post(

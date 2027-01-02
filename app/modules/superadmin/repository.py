@@ -13,6 +13,7 @@ from app.modules.superadmin.models import (
     Centre,
     CentreStaff,
     Organisation,
+    OrganisationOwner,
     Plan,
     PlatformSetting,
     Subscription,
@@ -137,6 +138,7 @@ class SuperAdminRepository:
                 selectinload(Organisation.owner_user),
                 selectinload(Organisation.centres),
                 selectinload(Organisation.subscriptions).selectinload(Subscription.plan),
+                selectinload(Organisation.owners).selectinload(OrganisationOwner.user),
             )
             .order_by(Organisation.created_at.desc())
             .offset(offset)
@@ -156,6 +158,31 @@ class SuperAdminRepository:
             selectinload(Organisation.owner_user),
             selectinload(Organisation.centres),
             selectinload(Organisation.subscriptions).selectinload(Subscription.plan),
+            selectinload(Organisation.owners).selectinload(OrganisationOwner.user),
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def list_org_owners(self, organisation_id: uuid.UUID) -> list[OrganisationOwner]:
+        """List all owner records for an organisation."""
+        stmt = (
+            select(OrganisationOwner)
+            .where(OrganisationOwner.organisation_id == organisation_id)
+            .options(selectinload(OrganisationOwner.user))
+            .order_by(OrganisationOwner.is_primary.desc(), OrganisationOwner.created_at.asc())
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def get_org_owner(
+        self, organisation_id: uuid.UUID, user_id: uuid.UUID
+    ) -> OrganisationOwner | None:
+        """Fetch a specific owner mapping for an organisation."""
+        stmt = (
+            select(OrganisationOwner)
+            .where(
+                OrganisationOwner.organisation_id == organisation_id,
+                OrganisationOwner.user_id == user_id,
+            )
+            .options(selectinload(OrganisationOwner.user))
         )
         return (await self.session.execute(stmt)).scalar_one_or_none()
 
