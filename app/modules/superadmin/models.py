@@ -58,6 +58,12 @@ class Organisation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     owner_name: Mapped[str] = mapped_column(String(150), nullable=False)
     owner_phone: Mapped[str] = mapped_column(String(20), nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="Active", index=True, nullable=False)
+    centre_invite_token: Mapped[str | None] = mapped_column(
+        String(64), unique=True, index=True, nullable=True
+    )
+    centre_invite_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="true", nullable=False
+    )
 
     owner_user: Mapped["User | None"] = relationship(foreign_keys=[owner_user_id])
     centres: Mapped[list["Centre"]] = relationship(

@@ -159,6 +159,24 @@ class SuperAdminRepository:
         )
         return (await self.session.execute(stmt)).scalar_one_or_none()
 
+    async def get_organisation_by_invite_token(
+        self, token: str, *, for_update: bool = False
+    ) -> Organisation | None:
+        """Fetch an organisation by its shareable centre onboarding token."""
+        stmt = select(Organisation).where(Organisation.centre_invite_token == token)
+        if for_update:
+            stmt = stmt.with_for_update()
+        stmt = stmt.options(
+            selectinload(Organisation.centres),
+            selectinload(Organisation.subscriptions).selectinload(Subscription.plan),
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def get_centre_by_code(self, code: str) -> Centre | None:
+        """Fetch a centre by its unique code."""
+        stmt = select(Centre).where(func.upper(Centre.code) == code.strip().upper())
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
     # --- Centres ---
     async def list_centres(
         self,

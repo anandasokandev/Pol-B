@@ -119,8 +119,71 @@ class OrganisationSummaryResponse(BaseModel):
     centres_used: int = 0
     centres_limit: int = 0
     purchased_centres: int | None = None
+    centre_invite_token: str | None = None
+    centre_invite_enabled: bool = True
     status: str
     created_at: datetime
+
+
+class CentreOnboardingLinkRequest(BaseModel):
+    """SuperAdmin request to generate, regenerate, or toggle a centre onboarding link."""
+
+    regenerate: bool = False
+    enabled: bool | None = None
+
+
+class CentreOnboardingLinkResponse(BaseModel):
+    """Shareable centre onboarding link metadata for an organisation."""
+
+    organisation_id: uuid.UUID
+    organisation_name: str
+    token: str
+    enabled: bool
+    centres_used: int
+    centres_limit: int
+
+
+class PublicCentreOnboardingCentreItem(BaseModel):
+    """Existing centre summary shown on the public onboarding page."""
+
+    id: uuid.UUID
+    code: str
+    name: str
+    district: str
+
+
+class PublicCentreOnboardingInfoResponse(BaseModel):
+    """Public state for an organisation's shareable centre onboarding link."""
+
+    organisation_name: str
+    organisation_code: str
+    owner_name: str
+    plan_name: str | None = None
+    centres_used: int
+    centres_limit: int
+    remaining_slots: int
+    can_create: bool
+    blocked_reason: str | None = None
+    existing_centres: list[PublicCentreOnboardingCentreItem] = Field(default_factory=list)
+
+
+class PublicCentreOnboardingCreateRequest(BaseModel):
+    """Public request payload to register a new centre via an onboarding link."""
+
+    name: str = Field(min_length=2, max_length=150)
+    code: str | None = Field(default=None, max_length=30)
+    district: str = Field(min_length=2, max_length=100)
+    address: str = Field(min_length=2, max_length=255)
+    phone: str = Field(min_length=7, max_length=20)
+
+
+class PublicCentreOnboardingCreateResponse(BaseModel):
+    """Response returned after creating a centre via an onboarding link."""
+
+    centre: PublicCentreOnboardingCentreItem
+    centres_used: int
+    centres_limit: int
+    remaining_slots: int
 
 
 class OrganisationListResponse(BaseModel):
