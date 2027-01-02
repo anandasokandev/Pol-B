@@ -51,8 +51,14 @@ jobs:
 
       - name: Verify a single Alembic head
         run: |
-          head_count=$(uv run alembic heads | grep -c ' (head)$')
-          test "$head_count" -eq 1
+          heads_output=$(uv run alembic heads)
+          echo "Detected Alembic heads:"
+          echo "$heads_output"
+          head_count=$(printf '%s\n' "$heads_output" | grep -c ' (head)$' || true)
+          if [ "$head_count" -ne 1 ]; then
+            echo "ERROR: Expected exactly 1 Alembic head, found $head_count." >&2
+            exit 1
+          fi
 
       - name: Validate Alembic migrations
         run: uv run alembic upgrade head

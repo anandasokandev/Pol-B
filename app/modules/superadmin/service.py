@@ -238,8 +238,8 @@ class SuperAdminService:
             centres_used=len(org.centres),
             centres_limit=self._effective_centres_limit(latest_sub),
             purchased_centres=latest_sub.purchased_centres if latest_sub else None,
-            centre_invite_token=org.centre_invite_token,
-            centre_invite_enabled=org.centre_invite_enabled,
+            centre_invite_token=getattr(org, "centre_invite_token", None),
+            centre_invite_enabled=getattr(org, "centre_invite_enabled", True),
             status=org.status,
             created_at=org.created_at,
         )
