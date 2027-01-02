@@ -1,6 +1,7 @@
 """Business logic and transaction management for Super Admin platform APIs."""
 
 import re
+import secrets
 import uuid
 from datetime import timedelta
 from decimal import Decimal
@@ -24,6 +25,8 @@ from app.modules.superadmin.schemas import (
     CentreCreateRequest,
     CentreDetailResponse,
     CentreListResponse,
+    CentreOnboardingLinkRequest,
+    CentreOnboardingLinkResponse,
     CentreStaffResponse,
     CentreSummaryResponse,
     CentreUpdateRequest,
@@ -42,6 +45,10 @@ from app.modules.superadmin.schemas import (
     PlanUpdateRequest,
     PlatformSettingSectionResponse,
     PlatformSettingUpdateRequest,
+    PublicCentreOnboardingCentreItem,
+    PublicCentreOnboardingCreateRequest,
+    PublicCentreOnboardingCreateResponse,
+    PublicCentreOnboardingInfoResponse,
     RecordPaymentRequest,
     ReportsResponse,
     SetOrganisationPasswordRequest,
@@ -231,6 +238,8 @@ class SuperAdminService:
             centres_used=len(org.centres),
             centres_limit=self._effective_centres_limit(latest_sub),
             purchased_centres=latest_sub.purchased_centres if latest_sub else None,
+            centre_invite_token=org.centre_invite_token,
+            centre_invite_enabled=org.centre_invite_enabled,
             status=org.status,
             created_at=org.created_at,
         )
@@ -1070,4 +1079,185 @@ class SuperAdminService:
             section_key=existing.section_key,
             data=existing.data,
             updated_at=existing.updated_at,
+        )
+
+    # --- Shareable Centre Onboarding Link ---
+    async def manage_centre_onboarding_link(
+        self,
+        identifier: str,
+        payload: CentreOnboardingLinkRequest,
+    ) -> CentreOnboardingLinkResponse:
+        org = await self.repo.get_organisation(identifier)
+        if org is None:
+            raise NotFoundException("Organisation not found.")
+
+        if payload.regenerate or not org.centre_invite_token:
+            token = secrets.token_urlsafe(24)
+            while await self.repo.get_organisation_by_invite_token(token) is not None:
+                token = secrets.token_urlsafe(24)
+            org.centre_invite_token = token
+
+        if payload.enabled is not None:
+            org.centre_invite_enabled = payload.enabled
+
+        await self.session.commit()
+        await self.session.refresh(org)
+
+        sorted_subs = sorted(org.subscriptions, key=lambda s: s.created_at, reverse=True)
+        latest_sub = sorted_subs[0] if sorted_subs else None
+        centres_limit = self._effective_centres_limit(latest_sub)
+
+        return CentreOnboardingLinkResponse(
+            organisation_id=org.id,
+            organisation_name=org.name,
+            token=org.centre_invite_token or "",
+            enabled=org.centre_invite_enabled,
+            centres_used=len(org.centres),
+            centres_limit=centres_limit,
+        )
+
+    def _evaluate_onboarding_access(
+        self, org: Organisation
+    ) -> tuple[bool, str | None, str | None, int, int]:
+        sorted_subs = sorted(org.subscriptions, key=lambda s: s.created_at, reverse=True)
+        latest_sub = sorted_subs[0] if sorted_subs else None
+        plan_name = latest_sub.plan.name if latest_sub and latest_sub.plan else None
+        centres_used = len(org.centres)
+        centres_limit = self._effective_centres_limit(latest_sub)
+        now = utc_now()
+
+        if not org.centre_invite_enabled:
+            return (
+                False,
+                "This centre onboarding link has been disabled by the administrator.",
+                plan_name,
+                centres_used,
+                centres_limit,
+            )
+        if org.status not in ("Active", "Trial"):
+            return (
+                False,
+                f"Organisation '{org.name}' is currently {org.status}.",
+                plan_name,
+                centres_used,
+                centres_limit,
+            )
+        if (
+            latest_sub is None
+            or latest_sub.status not in ("Active", "Trial", "Expiring Soon")
+            or latest_sub.expires_at < now
+        ):
+            return (
+                False,
+                "No active subscription found for this organisation. Please contact your administrator.",
+                plan_name,
+                centres_used,
+                centres_limit,
+            )
+        if centres_limit <= 0 or centres_used >= centres_limit:
+            return (
+                False,
+                f"Centre limit reached ({centres_used}/{centres_limit} centres used). "
+                "Upgrade your plan or contact SuperAdmin to add more centres.",
+                plan_name,
+                centres_used,
+                centres_limit,
+            )
+        return True, None, plan_name, centres_used, centres_limit
+
+    async def get_public_onboarding_info(
+        self, token: str
+    ) -> PublicCentreOnboardingInfoResponse:
+        org = await self.repo.get_organisation_by_invite_token(token.strip())
+        if org is None:
+            raise NotFoundException("Invalid or expired centre onboarding link.")
+
+        can_create, blocked_reason, plan_name, centres_used, centres_limit = (
+            self._evaluate_onboarding_access(org)
+        )
+        return PublicCentreOnboardingInfoResponse(
+            organisation_name=org.name,
+            organisation_code=org.code,
+            owner_name=org.owner_name,
+            plan_name=plan_name,
+            centres_used=centres_used,
+            centres_limit=centres_limit,
+            remaining_slots=max(0, centres_limit - centres_used),
+            can_create=can_create,
+            blocked_reason=blocked_reason,
+            existing_centres=[
+                PublicCentreOnboardingCentreItem(
+                    id=c.id,
+                    code=c.code,
+                    name=c.name,
+                    district=c.district,
+                )
+                for c in sorted(org.centres, key=lambda item: item.created_at)
+            ],
+        )
+
+    async def ensure_public_onboarding_token_valid(self, token: str) -> Organisation:
+        org = await self.repo.get_organisation_by_invite_token(token.strip())
+        if org is None:
+            raise NotFoundException("Invalid or expired centre onboarding link.")
+        if not org.centre_invite_enabled or org.status not in ("Active", "Trial"):
+            raise BusinessRuleException(
+                "This centre onboarding link is currently unavailable.",
+                error_code="ONBOARDING_LINK_DISABLED",
+            )
+        return org
+
+    async def create_public_onboarding_centre(
+        self,
+        token: str,
+        payload: PublicCentreOnboardingCreateRequest,
+    ) -> PublicCentreOnboardingCreateResponse:
+        org = await self.repo.get_organisation_by_invite_token(token.strip(), for_update=True)
+        if org is None:
+            raise NotFoundException("Invalid or expired centre onboarding link.")
+
+        can_create, blocked_reason, _, centres_used, centres_limit = (
+            self._evaluate_onboarding_access(org)
+        )
+        if not can_create:
+            raise BusinessRuleException(
+                blocked_reason or "Cannot create centre with this link.",
+                error_code="CENTRE_LIMIT_REACHED",
+            )
+
+        if payload.code and payload.code.strip():
+            code = payload.code.strip().upper()
+            if await self.repo.get_centre_by_code(code) is not None:
+                raise DuplicateRecordException(f"Centre code '{code}' is already in use.")
+        else:
+            seq = centres_used + 1
+            code = f"PUC-{str(seq).zfill(3)}"
+            while await self.repo.get_centre_by_code(code) is not None:
+                seq += 1
+                code = f"PUC-{str(seq).zfill(3)}"
+
+        centre = Centre(
+            code=code,
+            name=payload.name.strip(),
+            organisation_id=org.id,
+            district=payload.district.strip(),
+            address=payload.address.strip(),
+            phone=payload.phone.strip(),
+            status="Active",
+        )
+        self.session.add(centre)
+        await self.session.commit()
+        await self.session.refresh(centre)
+
+        new_used = centres_used + 1
+        return PublicCentreOnboardingCreateResponse(
+            centre=PublicCentreOnboardingCentreItem(
+                id=centre.id,
+                code=centre.code,
+                name=centre.name,
+                district=centre.district,
+            ),
+            centres_used=new_used,
+            centres_limit=centres_limit,
+            remaining_slots=max(0, centres_limit - new_used),
         )

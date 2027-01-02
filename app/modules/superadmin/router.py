@@ -12,6 +12,8 @@ from app.modules.superadmin.schemas import (
     CentreCreateRequest,
     CentreDetailResponse,
     CentreListResponse,
+    CentreOnboardingLinkRequest,
+    CentreOnboardingLinkResponse,
     CentreSummaryResponse,
     CentreUpdateRequest,
     ChangePlanRequest,
@@ -27,6 +29,9 @@ from app.modules.superadmin.schemas import (
     PlanUpdateRequest,
     PlatformSettingSectionResponse,
     PlatformSettingUpdateRequest,
+    PublicCentreOnboardingCreateRequest,
+    PublicCentreOnboardingCreateResponse,
+    PublicCentreOnboardingInfoResponse,
     RecordPaymentRequest,
     ReportsResponse,
     SetOrganisationPasswordRequest,
@@ -219,6 +224,68 @@ async def set_organisation_password(
     """Create or reset login credentials for an organisation owner."""
     org = await SuperAdminService(session).set_organisation_password(identifier, payload)
     return SuccessResponse(message="Owner password saved successfully.", data=org)
+
+
+@router.post(
+    "/organisations/{identifier}/onboarding-link",
+    response_model=SuccessResponse[CentreOnboardingLinkResponse],
+)
+async def manage_organisation_onboarding_link(
+    identifier: str,
+    payload: CentreOnboardingLinkRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[CentreOnboardingLinkResponse]:
+    """Generate, regenerate, or toggle the shareable centre onboarding link."""
+    data = await SuperAdminService(session).manage_centre_onboarding_link(identifier, payload)
+    return SuccessResponse(message="Centre onboarding link ready.", data=data)
+
+
+public_onboarding_router = APIRouter(
+    prefix="/public/centre-onboarding",
+    tags=["Public Centre Onboarding"],
+)
+
+
+@public_onboarding_router.get(
+    "/{token}",
+    response_model=SuccessResponse[PublicCentreOnboardingInfoResponse],
+)
+async def get_public_centre_onboarding_info(
+    token: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[PublicCentreOnboardingInfoResponse]:
+    """Retrieve organisation and centre-limit status for a shareable onboarding link."""
+    data = await SuperAdminService(session).get_public_onboarding_info(token)
+    return SuccessResponse(message="Onboarding link details retrieved.", data=data)
+
+
+@public_onboarding_router.get("/{token}/pincode/{pincode}")
+async def lookup_public_onboarding_pincode(
+    token: str,
+    pincode: str,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Lookup India Post details for a PIN code using an active onboarding link."""
+    from app.modules.owner.service import OwnerService
+
+    await SuperAdminService(session).ensure_public_onboarding_token_valid(token)
+    data = await OwnerService(session).lookup_pincode(pincode)
+    return SuccessResponse(message="PIN code details retrieved.", data=data)
+
+
+@public_onboarding_router.post(
+    "/{token}/centres",
+    response_model=SuccessResponse[PublicCentreOnboardingCreateResponse],
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_public_onboarding_centre(
+    token: str,
+    payload: PublicCentreOnboardingCreateRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> SuccessResponse[PublicCentreOnboardingCreateResponse]:
+    """Create a centre for an organisation via its shareable onboarding link."""
+    data = await SuperAdminService(session).create_public_onboarding_centre(token, payload)
+    return SuccessResponse(message="Centre created successfully.", data=data)
 
 
 # --- Centres ---
